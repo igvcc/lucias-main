@@ -1,0 +1,23 @@
+# Peer-review merge model: any maintainer in @luciasvi/maintainers can review,
+# approve, and queue PRs once CI is green (GitHub enforces no self-approval).
+* @igvcc @luciasvi/maintainers @ZerefDragnee1l @vanya890 @ambrosia-works @SteamEngineAmur @ExzoTikStyle @Logan1h @prikhi @erdtreefaithful @owsware @aptenstudio @Kal0s-design @kadiratesdev @smacket-dev @MertBak
+
+# Strictly repository-admin only (CI/workflows, build scripts, cargo config,
+# dependencies, executable launcher/shell scripts, and PR #376 blob scoping).
+/.github/ @igvcc
+**/.cargo/ @igvcc
+**/Cargo.toml @igvcc
+/Cargo.lock @igvcc
+**/build.rs @igvcc
+/docs/launchers/ @igvcc
+/linux/ @igvcc
+*.bat @igvcc
+*.cmd @igvcc
+*.ps1 @igvcc
+*.sh @igvcc
+/crates/lucias-gpu/src/pipeline/blobs.rs @igvcc
+
+# Shader & replacement-shader changes (Cache: PARTIAL/FULL) — require admin or shader reviewer sign-off
+# so cache-invalidating PRs are batched into the planned Cache: FULL milestone.
+/crates/lucias-shader/ @igvcc @luciasvi/shader-reviewers @vanya890 @owsware @aptenstudio @SteamEngineAmur
+/shaders/ @igvcc @luciasvi/shader-reviewers @vanya890 @owsware @aptenstudio
