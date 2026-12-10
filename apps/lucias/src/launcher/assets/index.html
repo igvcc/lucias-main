@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>LUCIA'S VI — Unified Launcher</title>
+<style>
+  :root {
+    --bg: #090a0f;
+    --surface: #131620;
+    --surface2: #191d2b;
+    --glass: rgba(19, 22, 32, 0.78);
+    --border: rgba(255, 255, 255, 0.11);
+    --accent: #ff2e63;
+    --accent2: #08d9d6;
+    --text: #f5f6fa;
+    --muted: #98a0b8;
+    --ok: #30d158;
+    --warn: #ff9f0a;
+    --err: #ff453a;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    overflow-x: hidden;
+    min-height: 100vh;
+  }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: #0d0f16; }
+  ::-webkit-scrollbar-thumb { background: #292f42; border-radius: 4px; }
+
+  /* Floating Netflix Navbar */
+  .nav {
+    position: fixed; top: 0; left: 0; right: 0; z-index: 50;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 32px;
+    background: linear-gradient(180deg, rgba(9,10,15,0.95) 0%, rgba(9,10,15,0.4) 75%, rgba(9,10,15,0) 100%);
+    backdrop-filter: blur(10px);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo {
+    font-size: 24px; font-weight: 900; letter-spacing: 2.5px;
+    background: linear-gradient(90deg, #ff2e63, #ff7eb3, #08d9d6);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .hw-badge {
+    font-size: 11.5px; font-weight: 600;
+    padding: 4px 11px; border-radius: 999px;
+    background: rgba(8, 217, 214, 0.12); border: 1px solid rgba(8, 217, 214, 0.35);
+    color: #8af4f2;
+  }
+  .nav-right { display: flex; align-items: center; gap: 9px; }
+  .pill-status {
+    display: flex; align-items: center; gap: 8px;
+    padding: 6px 13px; border-radius: 999px;
+    background: var(--glass); border: 1px solid var(--border);
+    font-size: 12.5px; font-weight: 600;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .dot.running { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+  .dot.err { background: var(--err); box-shadow: 0 0 8px var(--err); }
+  .nav-btn {
+    background: var(--glass); border: 1px solid var(--border); color: var(--text);
+    padding: 7px 13px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; transition: 0.16s;
+  }
+  .nav-btn:hover { background: rgba(255,255,255,0.14); transform: translateY(-1px); }
+
+  /* Full-Bleed Netflix Hero */
+  .hero {
+    position: relative; min-height: 390px; width: 100%;
+    background: url('app://localhost/assets/hero.jpg') center/cover no-repeat,
+                radial-gradient(circle at 75% 30%, #3b1038, #090a0f 70%);
+    display: flex; align-items: flex-end; padding: 90px 36px 30px;
+  }
+  .hero::before {
+    content: ''; position: absolute; inset: 0;
+    background: linear-gradient(90deg, rgba(9,10,15,0.96) 0%, rgba(9,10,15,0.72) 52%, rgba(9,10,15,0.18) 100%),
+                linear-gradient(0deg, var(--bg) 0%, rgba(9,10,15,0.08) 55%);
+  }
+  .hero-content { position: relative; z-index: 2; max-width: 720px; width: 100%; }
+  .hero-kicker {
+    font-size: 11.5px; font-weight: 800; letter-spacing: 2px; color: var(--accent2);
+    text-transform: uppercase; margin-bottom: 6px;
+  }
+  .hero-title {
+    font-size: 44px; font-weight: 900; line-height: 1.05; letter-spacing: -0.5px;
+    margin-bottom: 10px; text-shadow: 0 4px 24px rgba(0,0,0,0.75);
+  }
+  .hero-desc { font-size: 14px; line-height: 1.5; color: #d5d9e6; margin-bottom: 20px; max-width: 600px; }
+
+  .setup-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 14px;
+    background: rgba(255, 69, 58, 0.16); border: 1px solid rgba(255, 69, 58, 0.5);
+    padding: 12px 16px; border-radius: 10px; margin-bottom: 16px;
+  }
+  .setup-banner.show { display: flex; }
+  .setup-banner span { font-size: 13px; color: #ffd4d1; }
+
+  .hero-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .btn-play {
+    display: inline-flex; align-items: center; gap: 9px;
+    background: #ffffff; color: #090a0f; border: none;
+    padding: 13px 32px; border-radius: 10px;
+    font-size: 15.5px; font-weight: 800; letter-spacing: 0.4px;
+    cursor: pointer; transition: 0.16s; box-shadow: 0 10px 28px rgba(255,46,99,0.28);
+  }
+  .btn-play:hover { background: var(--accent); color: #fff; transform: scale(1.03); }
+  .btn-play.stop { background: var(--err); color: #fff; }
+  .btn-play.stop:hover { background: #ff6961; }
+  .btn-sec {
+    background: rgba(255,255,255,0.11); backdrop-filter: blur(10px);
+    color: #fff; border: 1px solid rgba(255,255,255,0.2);
+    padding: 12px 18px; border-radius: 10px; font-size: 13.5px; font-weight: 600;
+    cursor: pointer; transition: 0.16s;
+  }
+  .btn-sec:hover { background: rgba(255,255,255,0.2); }
+
+  /* Live Telemetry Strip */
+  .telemetry {
+    margin-top: 18px; display: flex; gap: 12px; flex-wrap: wrap;
+  }
+  .t-chip {
+    background: rgba(19,22,32,0.82); border: 1px solid var(--border);
+    padding: 6px 12px; border-radius: 8px; font-size: 12px; color: var(--muted);
+  }
+  .t-chip b { color: var(--text); margin-left: 4px; }
+
+  /* Shelves */
+  .main { padding: 8px 36px 44px; display: flex; flex-direction: column; gap: 26px; }
+  .shelf-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 11px; }
+  .shelf-title { font-size: 17px; font-weight: 800; letter-spacing: 0.2px; }
+  .shelf-sub { font-size: 12px; color: var(--muted); }
+
+  .row {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+    gap: 14px;
+  }
+  .card {
+    position: relative; border-radius: 12px; overflow: hidden;
+    background: var(--surface); border: 1.5px solid var(--border);
+    cursor: pointer; transition: 0.18s; display: flex; flex-direction: column;
+  }
+  .card:hover { transform: translateY(-3px); border-color: rgba(255,255,255,0.32); }
+  .card.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent), 0 12px 26px rgba(255,46,99,0.22); }
+  .card-img { height: 118px; background-size: cover; background-position: center; position: relative; }
+  .card-img::after {
+    content: ''; position: absolute; inset: 0;
+    background: linear-gradient(0deg, var(--surface) 0%, rgba(19,22,32,0.12) 100%);
+  }
+  .card-tag {
+    position: absolute; top: 9px; left: 9px; z-index: 2;
+    font-size: 10px; font-weight: 800; letter-spacing: 0.8px;
+    padding: 3px 8px; border-radius: 6px;
+    background: rgba(9,10,15,0.78); border: 1px solid rgba(255,255,255,0.18); color: #fff;
+  }
+  .card.active .card-tag { background: var(--accent); border-color: var(--accent); }
+  .card-del {
+    position: absolute; top: 8px; right: 8px; z-index: 3;
+    width: 24px; height: 24px; border-radius: 6px; border: none;
+    background: rgba(9,10,15,0.78); color: #ff8580; cursor: pointer; font-weight: 700;
+  }
+  .card-del:hover { background: var(--err); color: #fff; }
+  .card-body { padding: 10px 13px 13px; display: flex; flex-direction: column; gap: 5px; flex: 1; }
+  .card-name { font-size: 14.5px; font-weight: 800; }
+  .card-desc { font-size: 11.8px; color: var(--muted); line-height: 1.4; }
+  .card-add {
+    justify-content: center; align-items: center; min-height: 195px;
+    border-style: dashed; background: rgba(255,255,255,0.02); gap: 8px; color: var(--muted);
+  }
+  .card-add:hover { color: #fff; border-color: var(--accent2); }
+
+  /* Presets */
+  .preset-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .preset {
+    background: var(--surface); border: 1.5px solid var(--border);
+    border-radius: 11px; padding: 14px 16px; cursor: pointer; transition: 0.16s;
+  }
+  .preset:hover { border-color: var(--accent2); transform: translateY(-2px); }
+  .preset-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px; }
+  .preset-name { font-size: 14px; font-weight: 800; }
+  .preset-badge { font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 999px; background: rgba(8,217,214,0.16); color: var(--accent2); }
+  .preset-desc { font-size: 12px; color: var(--muted); line-height: 1.4; }
+
+  /* Quick Settings Grid */
+  .settings-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px;
+  }
+  .setting-box {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .setting-label { font-size: 11.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.7px; }
+  .seg { display: flex; gap: 5px; flex-wrap: wrap; }
+  .seg button {
+    flex: 1; min-width: 52px; padding: 6px 8px; border-radius: 7px;
+    background: var(--surface2); border: 1px solid var(--border); color: var(--muted);
+    font-size: 12px; font-weight: 600; cursor: pointer; transition: 0.14s;
+  }
+  .seg button:hover { color: #fff; }
+  .seg button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+  /* Modal (Doctor) */
+  .modal-bg {
+    position: fixed; inset: 0; z-index: 100; display: none;
+    background: rgba(5,6,10,0.78); backdrop-filter: blur(8px);
+    align-items: center; justify-content: center; padding: 24px;
+  }
+  .modal-bg.open { display: flex; }
+  .modal {
+    width: 100%; max-width: 640px; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 14px; padding: 22px 24px;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.65);
+  }
+  .modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+  .modal-head h2 { font-size: 18px; font-weight: 800; }
+  .check-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 18px; max-height: 360px; overflow-y: auto; }
+  .check-row {
+    display: flex; align-items: flex-start; gap: 11px;
+    background: var(--surface2); border: 1px solid var(--border);
+    padding: 10px 12px; border-radius: 9px;
+  }
+  .check-icon { font-size: 15px; line-height: 1.2; }
+  .check-name { font-size: 13px; font-weight: 700; }
+  .check-detail { font-size: 11.8px; color: var(--muted); word-break: break-word; }
+  .modal-foot { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
+
+  /* Remote Play card */
+  .rp-card {
+    display: none; align-items: center; gap: 20px; flex-wrap: wrap;
+    background: linear-gradient(135deg, rgba(16,22,36,0.92), rgba(22,18,36,0.92));
+    border: 1px solid rgba(110,168,255,0.35); border-radius: 16px;
+    padding: 16px 20px; margin-bottom: 18px;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.35);
+  }
+  .rp-card.show { display: flex; }
+  .rp-qr {
+    width: 144px; height: 144px; border-radius: 12px; overflow: hidden;
+    background: #fff; padding: 6px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    color: #111; font-size: 12px; font-weight: 700; text-align: center;
+  }
+  .rp-qr svg { width: 100%; height: 100%; display: block; }
+  .rp-info { flex: 1; min-width: 240px; display: flex; flex-direction: column; gap: 8px; }
+  .rp-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .rp-title { font-size: 16px; font-weight: 800; letter-spacing: 0.2px; }
+  .rp-badge {
+    font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px;
+    background: rgba(52,199,89,0.18); color: #6ef094; border: 1px solid rgba(52,199,89,0.4);
+  }
+  .rp-badge.wait {
+    background: rgba(255,214,10,0.15); color: #ffe169; border-color: rgba(255,214,10,0.35);
+  }
+  .rp-pin-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .rp-pin {
+    font-family: ui-monospace, Consolas, monospace; font-size: 20px; font-weight: 800;
+    letter-spacing: 4px; color: #fff; background: rgba(255,255,255,0.08);
+    padding: 4px 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.14);
+  }
+  .rp-url {
+    font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; color: #8ec5ff;
+    background: rgba(0,0,0,0.35); padding: 7px 10px; border-radius: 8px;
+    border: 1px solid rgba(255,255,255,0.12); word-break: break-all; user-select: text;
+  }
+  .rp-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+  /* Toast */
+  .toast {
+    position: fixed; bottom: 22px; right: 24px; z-index: 120;
+    background: rgba(19,22,32,0.95); border: 1px solid var(--accent2);
+    color: #fff; padding: 10px 16px; border-radius: 10px;
+    font-size: 13px; font-weight: 600; opacity: 0; pointer-events: none;
+    transform: translateY(8px); transition: 0.2s;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+  <header class="nav">
+    <div class="brand">
+      <div class="logo">LUCIA'S VI</div>
+      <div class="hw-badge" id="hwBadge">Detecting hardware...</div>
+    </div>
+    <div class="nav-right">
+      <div class="pill-status"><span class="dot" id="statusDot"></span><span id="statusText">Ready</span></div>
+      <button class="nav-btn" onclick="openDoctor()">🩺 Doctor</button>
+      <button class="nav-btn" onclick="send({cmd:'backup_saves'})">💾 Backup</button>
+      <button class="nav-btn" onclick="send({cmd:'open_path', kind:'screenshots'})">📸 Shots</button>
+      <button class="nav-btn" onclick="send({cmd:'open_path', kind:'folder'})">📂 Folder</button>
+      <button class="nav-btn" onclick="send({cmd:'open_path', kind:'logs'})">📄 Logs</button>
+    </div>
+  </header>
+
+  <section class="hero">
+    <div class="hero-content">
+      <div class="hero-kicker" id="heroKicker">UNIFIED LAUNCHER &amp; EMULATOR • v1.4.0</div>
+      <h1 class="hero-title" id="heroTitle">Lucia's Series S (Smooth)</h1>
+      <p class="hero-desc" id="heroDesc">Single-file Rust launcher and Xbox Series runtime with 6× faster CPU prep (3.2 ms), WaitOnAddress fence sync, 0-refusal 4000 MB streaming, Dynamic VRAM Governor, dedicated FG present queue, F4/F9/F10 overlays, and F12 PNG screenshots.</p>
+
+      <div class="setup-banner" id="setupBanner">
+        <span><b>First-time setup:</b> Select the folder containing <code>game_scarlett_master.exe</code> to play.</span>
+        <button class="btn-sec" style="padding:8px 14px" onclick="send({cmd:'select_game_dir'})">📁 Select Game Folder</button>
+      </div>
+
+      <div class="hero-actions">
+        <button class="btn-play" id="playBtn" onclick="onPlayClick()">▶ PLAY</button>
+        <button class="btn-sec" onclick="send({cmd:'auto_optimize'})">✨ Auto-Optimize for My PC</button>
+        <button class="btn-sec" onclick="send({cmd:'select_game_dir'})">📁 Game Folder</button>
+      </div>
+
+      <div class="telemetry">
+        <div class="t-chip">Avg FPS:<b id="tFps">--</b></div>
+      </div>
+    </div>
+  </section>
+
+  <main class="main">
+    <section class="rp-card" id="rpCard">
+      <div class="rp-qr" id="rpQr">Generating QR...</div>
+      <div class="rp-info">
+        <div class="rp-head">
+          <div class="rp-title">📱 Remote Play (iPhone / Web)</div>
+          <span class="rp-badge wait" id="rpBadge">Starting...</span>
+        </div>
+        <div class="rp-pin-row">
+          <span style="font-size:12px;color:var(--muted)">PIN:</span>
+          <span class="rp-pin" id="rpPin">------</span>
+          <span style="font-size:12px;color:var(--muted)">Scan QR with iPhone Camera or open the link below</span>
+        </div>
+        <div class="rp-url" id="rpUrl">Waiting for Cloudflare tunnel...</div>
+        <div class="rp-actions">
+          <button class="nav-btn" onclick="copyRemoteUrl()">📋 Copy Link</button>
+          <button class="nav-btn" onclick="copyRemotePin()">🔑 Copy PIN</button>
+          <button class="nav-btn" onclick="send({cmd:'set_setting', key:'remote_play', value:'0'})">✕ Turn Off Remote Play</button>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <div class="shelf-head">
+        <div class="shelf-title">Builds</div>
+        <div class="shelf-sub" id="recSummary">Built-in unified engine + any local or custom builds</div>
+      </div>
+      <div class="row" id="buildsRow"></div>
+    </section>
+
+    <section>
+      <div class="shelf-head">
+        <div class="shelf-title">1-Click Graphics Presets</div>
+        <div class="shelf-sub">NVIDIA DLSS + Streamline Frame Generation</div>
+      </div>
+      <div class="preset-row">
+        <div class="preset" onclick="send({cmd:'apply_preset', preset:'series-s-smooth'})">
+          <div class="preset-top"><span class="preset-name">Series S Smooth</span><span class="preset-badge">8 GB BEST</span></div>
+          <div class="preset-desc">1080p Balanced, FG 2x/3x, TD2, 4000 MB stream budget (0 pager refusals) + Dynamic VRAM Governor. Smooth ~80-95 FPS with DLSS FG 3x.</div>
+        </div>
+        <div class="preset" onclick="send({cmd:'apply_preset', preset:'series-x-balanced'})">
+          <div class="preset-top"><span class="preset-name">Series X Balanced</span><span class="preset-badge">HIGH 1080P</span></div>
+          <div class="preset-desc">Xbox Series X lighting &amp; shadows at 1080p Balanced with sharper TD1 textures.</div>
+        </div>
+        <div class="preset" onclick="send({cmd:'apply_preset', preset:'series-x-native'})">
+          <div class="preset-top"><span class="preset-name">Series X Native 1080p</span><span class="preset-badge">100% DLAA</span></div>
+          <div class="preset-desc">Full native 1920x1080 rendering with zero downscaling. Best for 12-16 GB GPUs or FG 2x/3x.</div>
+        </div>
+        <div class="preset" onclick="send({cmd:'apply_preset', preset:'turbo-6gb'})">
+          <div class="preset-top"><span class="preset-name">Turbo (Low VRAM)</span><span class="preset-badge">6 GB MAX FPS</span></div>
+          <div class="preset-desc">720p upscaled, low shadows, 2400 MB stream budget. Built for 6 GB cards &amp; maximum FPS.</div>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <div class="shelf-head">
+        <div class="shelf-title">Quick Settings</div>
+        <div class="shelf-sub">Saved instantly to settings.ini, options.ini, and launcher config</div>
+      </div>
+      <div class="settings-grid" id="settingsGrid"></div>
+    </section>
+  </main>
+
+  <div class="modal-bg" id="doctorModal" onclick="if(event.target===this) closeDoctor()">
+    <div class="modal">
+      <div class="modal-head">
+        <h2>🩺 System Doctor &amp; Diagnostics</h2>
+        <button class="nav-btn" onclick="closeDoctor()">✕ Close</button>
+      </div>
+      <div class="check-list" id="doctorList"></div>
+      <div class="modal-foot">
+        <button class="nav-btn" onclick="send({cmd:'select_game_dir'})">📁 Select Game Folder</button>
+        <button class="nav-btn" onclick="send({cmd:'fix_nvidia_heap'})">⚡ Fix NVIDIA 2048 MB Heap</button>
+        <button class="nav-btn" onclick="send({cmd:'clear_shader_cache'})">🧹 Clear Shader Cache</button>
+        <button class="nav-btn" style="border-color:var(--accent2);color:var(--accent2)" onclick="send({cmd:'run_repair'})">🔧 1-Click Repair</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+<script>
+let STATE = null;
+let toastTimer = null;
+
+function send(obj) {
+  if (window.ipc) window.ipc.postMessage(JSON.stringify(obj));
+}
+
+function showToast(msg) {
+  if (!msg) return;
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 3200);
+}
+
+function openDoctor() {
+  document.getElementById('doctorModal').classList.add('open');
+  send({ cmd: 'run_doctor' });
+}
+function closeDoctor() {
+  document.getElementById('doctorModal').classList.remove('open');
+}
+
+function copyRemoteUrl() {
+  const url = STATE && STATE.remote && STATE.remote.url;
+  if (!url) return;
+  navigator.clipboard.writeText(url).then(() => showToast('Remote Play link copied!')).catch(() => {});
+}
+
+function copyRemotePin() {
+  const pin = STATE && STATE.remote && STATE.remote.pin;
+  if (!pin) return;
+  navigator.clipboard.writeText(pin).then(() => showToast('PIN copied!')).catch(() => {});
+}
+
+function onPlayClick() {
+  if (!STATE) return;
+  if (STATE.running && STATE.running.length > 0) {
+    send({ cmd: 'stop_game' });
+  } else {
+    send({ cmd: 'launch', build_id: STATE.selected_build });
+  }
+}
+
+function renderSeg(label, key, current, opts) {
+  const btns = opts.map(([val, text]) => {
+    const on = String(current).toLowerCase() === String(val).toLowerCase() ? 'on' : '';
+    return `<button class="${on}" onclick="send({cmd:'set_setting', key:'${key}', value:'${val}'})">${text}</button>`;
+  }).join('');
+  return `<div class="setting-box"><div class="setting-label">${label}</div><div class="seg">${btns}</div></div>`;
+}
+
+window.__onLauncherState = function(st) {
+  STATE = st;
+  if (st.toast) showToast(st.toast);
+
+  const hw = st.hardware;
+  const vramGb = (hw.vram_mb / 1024).toFixed(0);
+  document.getElementById('hwBadge').textContent = `${hw.gpu_name} (${vramGb} GB) • ${hw.cpu_threads}T`;
+  document.getElementById('recSummary').textContent = `Recommended: ${st.recommended_summary}`;
+
+  const isRunning = st.running && st.running.length > 0;
+  const dot = document.getElementById('statusDot');
+  const statusText = document.getElementById('statusText');
+  const playBtn = document.getElementById('playBtn');
+  dot.className = 'dot ' + (isRunning ? 'running' : (st.game_dir_ok ? '' : 'err'));
+  statusText.textContent = isRunning ? `Running (${st.running[0]})` : (st.game_dir_ok ? 'Ready' : 'Setup Needed');
+
+  playBtn.textContent = isRunning ? '■ STOP GAME' : '▶ PLAY';
+  playBtn.className = 'btn-play ' + (isRunning ? 'stop' : '');
+
+  document.getElementById('setupBanner').classList.toggle('show', !st.game_dir_ok);
+
+  const active = (st.builds || []).find(b => b.id === st.selected_build) || (st.builds || [])[0];
+  if (active) {
+    document.getElementById('heroKicker').textContent = active.tag;
+    document.getElementById('heroTitle').textContent = active.name;
+    document.getElementById('heroDesc').textContent = active.desc;
+  }
+
+  // Telemetry (session-wide average FPS only)
+  const t = st.telemetry;
+  document.getElementById('tFps').textContent = t.fps;
+
+  // Builds
+  const row = document.getElementById('buildsRow');
+  row.innerHTML = (st.builds || []).map(b => {
+    const cls = b.id === st.selected_build ? 'card active' : 'card';
+    const del = b.removable ? `<button class="card-del" title="Remove" onclick="event.stopPropagation(); send({cmd:'remove_build', build_id:'${b.id}'})">✕</button>` : '';
+    return `<div class="${cls}" onclick="send({cmd:'select_build', build_id:'${b.id}'})">
+      <div class="card-img" style="background-image:url('${b.img}')">
+        <span class="card-tag">${b.tag}</span>${del}
+      </div>
+      <div class="card-body">
+        <div class="card-name">${b.name}</div>
+        <div class="card-desc">${b.desc}</div>
+      </div>
+    </div>`;
+  }).join('') + `<div class="card card-add" onclick="send({cmd:'add_build'})">
+    <div style="font-size:28px;font-weight:300">+</div>
+    <div style="font-size:13px;font-weight:700">Add Custom Build</div>
+    <div style="font-size:11px">.exe or .cmd</div>
+  </div>`;
+
+  // Quick Settings
+  const s = st.settings;
+  document.getElementById('settingsGrid').innerHTML = [
+    renderSeg('DLSS Frame Generation', 'frame_generation', s.frame_generation, [['off','Off'], ['2x','2x'], ['3x','3x']]),
+    renderSeg('Upscaler', 'upscaler', s.upscaler === 'off' ? 'off' : 'dlss', [['dlss','DLSS'], ['off','Off']]),
+    renderSeg('Render Scale', 'upscaler_mode', s.upscaler_mode, [['native','Native'], ['quality','Quality'], ['balanced','Balanced'], ['performance','Perf']]),
+    renderSeg('DLSS Preset', 'dlss_preset', s.dlss_preset, [['E','E (Fast)'], ['M','M (Transf.)']]),
+    renderSeg('Controller Prompts', 'prompts', s.prompts, [['playstation','PlayStation'], ['xbox','Xbox'], ['keys','Keyboard'], ['auto','Auto']]),
+    renderSeg('Stream Budget (MB)', 'stream_budget', s.stream_budget, [['2800','2800'], ['3600','3600'], ['4000','4000'], ['default','Default']]),
+    renderSeg('VRAM Guard', 'vram_guard', s.vram_guard ? '1' : '0', [['1','On'], ['0','Off']]),
+    renderSeg('Fast Startup (Skip Prewarm)', 'skip_prewarm', s.skip_prewarm ? '1' : '0', [['1','On'], ['0','Off']]),
+    renderSeg('F4 Mod Menu', 'trainer', s.trainer ? '1' : '0', [['1','On'], ['0','Off']]),
+    renderSeg('Skip Intro Video', 'skip_intro', s.skip_intro ? '1' : '0', [['1','On'], ['0','Off']]),
+    renderSeg('Remote Play (iPhone / Web)', 'remote_play', s.remote_play ? '1' : '0', [['1','On'], ['0','Off']]),
+    renderSeg('Remote Play Resolution', 'remote_width', String(s.remote_width || 1280), [['1280','720p'], ['1920','1080p']]),
+    renderSeg('Remote Play FPS', 'remote_fps', String(s.remote_fps || 60), [['30','30 FPS'], ['60','60 FPS']]),
+  ].join('');
+
+  // Remote Play live QR + Link + PIN card
+  const rp = st.remote || {};
+  const rpCard = document.getElementById('rpCard');
+  const showRp = Boolean(rp.enabled && (rp.active || isRunning));
+  rpCard.classList.toggle('show', showRp);
+  if (showRp) {
+    const badge = document.getElementById('rpBadge');
+    badge.textContent = rp.status || 'Starting...';
+    badge.className = 'rp-badge ' + (rp.status === 'Live' ? '' : 'wait');
+    document.getElementById('rpPin').textContent = rp.pin || '------';
+    document.getElementById('rpUrl').textContent = rp.url || 'Waiting for Cloudflare tunnel...';
+    const qrBox = document.getElementById('rpQr');
+    if (rp.qr_svg) {
+      if (qrBox.dataset.url !== rp.url) {
+        qrBox.innerHTML = rp.qr_svg;
+        qrBox.dataset.url = rp.url || '';
+      }
+    } else {
+      qrBox.textContent = rp.status || 'Starting...';
+      qrBox.dataset.url = '';
+    }
+  }
+
+  // Doctor modal if returned
+  if (st.doctor) {
+    document.getElementById('doctorList').innerHTML = st.doctor.map(c => `
+      <div class="check-row">
+        <div class="check-icon">${c.ok ? '✅' : '⚠️'}</div>
+        <div>
+          <div class="check-name">${c.name}</div>
+          <div class="check-detail">${c.detail}</div>
+        </div>
+      </div>`).join('');
+  }
+};
+
+window.addEventListener('DOMContentLoaded', () => {
+  send({ cmd: 'get_status' });
+  setInterval(() => send({ cmd: 'get_status' }), 2500);
+});
+</script>
+</body>
+</html>

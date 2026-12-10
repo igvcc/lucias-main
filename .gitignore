@@ -1,0 +1,7 @@
+/target
+/target-universal
+/dist
+**/*.rs.bk
+
+
+local-data/
