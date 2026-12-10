@@ -1,0 +1,78 @@
+[package]
+name = "lucias"
+description = "Lucia's VI — Unified Launcher & Xbox Series Runtime (GUI + CLI)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "lucias"
+path = "src/main.rs"
+
+[dependencies]
+lucias-core.workspace = true
+lucias-pe.workspace = true
+lucias-loader.workspace = true
+lucias-hle.workspace = true
+lucias-shader = { workspace = true, features = ["host"] }
+lucias-game.workspace = true
+lucias-menu.workspace = true
+# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+lucias-gpu.workspace = true
+mimalloc.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+iced-x86.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+lucias-tracy.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
+
+[target.'cfg(windows)'.dependencies]
+tao = "0.34"
+wry = "0.53"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.15"
+flate2 = "1"
+tar = "0.4"
+qrcode = { version = "0.14", default-features = false }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dwm",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+flate2 = "1"
+tar = "0.4"
+blake3.workspace = true
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "lucias-core/diagnostics",
+    "lucias-gpu/diagnostics",
+    "lucias-hle/diagnostics",
+    "lucias-loader/diagnostics",
+    "lucias-shader/diagnostics",
+]
+# A Tracy profiler client (`lucias-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["lucias-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`lucias-gpu` `aftermath.rs`, `LUCIAS_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["lucias-hle/aftermath"]
+
+[lints]
+workspace = true
