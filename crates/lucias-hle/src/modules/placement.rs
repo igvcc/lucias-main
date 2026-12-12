@@ -362,9 +362,45 @@ fn current_thread() -> *mut c_void {
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
 }
 
+/// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
+#[cfg(target_arch = "x86_64")]
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// Whether title/audio threads get [`FTZ_DAZ`]: on unless `LUCIAS_DENORMALS=keep`.
+fn flush_denormals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let keep = std::env::var("LUCIAS_DENORMALS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"));
+        if keep {
+            tracing::info!("float mode: denormals kept (LUCIAS_DENORMALS=keep)");
+        }
+        !keep
+    })
+}
+
+/// Enables the console's denormal handling (`FTZ` + `DAZ`) to avoid slow
+/// subnormal arithmetic in the title's mixer, Opus decoder, and DSP reverb.
+pub(crate) fn console_float_mode() {
+    if !flush_denormals() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr = 0u32;
+        // SAFETY: reads and writes this thread's SSE control word; only the
+        // two denormal bits change.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
+}
+
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run (the module's text). Called first by such a thread.
 pub fn title_thread() {
+    console_float_mode();
     bind(current_thread(), Side::Title);
 }
 

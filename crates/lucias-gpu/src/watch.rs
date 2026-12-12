@@ -419,11 +419,20 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 /// pages written since tracking began and the asking that last found each
 /// written, with the number of the asking that stands (as [`writes`] gives
 /// it). `None` if the kernel would have to be asked.
+#[allow(dead_code)]
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
     ahead_covers(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+}
+
+/// Allocation-free predicate check over what [`asked`] would return.
+pub(crate) fn any_asked(start: usize, end: usize, mut pred: impl FnMut(usize, u64) -> bool) -> Option<bool> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let j = journal_read();
+    ahead_covers(&j.ahead, first, last)
+        .then(|| j.written.range(first..last).any(|(&p, &w)| pred(p, w)))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -432,6 +441,15 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is neither write-watched nor
 /// view memory, which is guarded.
 pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    let mut out = Vec::new();
+    let now = writes_into(start, end, &mut out)?;
+    Some((now, out))
+}
+
+/// Same as [`writes`], writing `(page, asking)` into caller-supplied `out`
+/// (cleared first) to avoid per-call heap allocations.
+pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    out.clear();
     let _zone = lucias_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
@@ -441,26 +459,16 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     {
         let j = journal_read();
         if ahead_covers(&j.ahead, first, last) {
-            return Some((
-                j.ahead_asked,
-                j.written
-                    .range(first..last)
-                    .map(|(&p, &w)| (p, w))
-                    .collect(),
-            ));
+            out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+            return Some(j.ahead_asked);
         }
     }
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
     if ahead_covers(&j.ahead, first, last) {
-        return Some((
-            j.ahead_asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-        ));
+        out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+        return Some(j.ahead_asked);
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -523,13 +531,8 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     for page in guarded {
         written.insert(page, now);
     }
-    Some((
-        now,
-        written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
+    out.extend(written.range(first..last).map(|(&p, &w)| (p, w)));
+    Some(now)
 }
 
 /// Guarded blocks of view memory.

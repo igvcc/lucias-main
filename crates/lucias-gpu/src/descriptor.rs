@@ -348,7 +348,7 @@ pub(crate) extern "system" fn increment_size(_: This, kind: u32) -> u32 {
 /// What our render target views hold: the resource and the view
 /// description, turned into a host view when a command uses them.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RtvRecord {
     tag: u32,
     described: u32,
@@ -607,8 +607,8 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     }
 }
 
-/// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
+/// Sets of a thread's 2-way [`SHAPE_NUMBERS`].
+const SHAPE_NUMBERS_SETS: usize = 1 << 8;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -626,11 +626,18 @@ pub(crate) fn shapes_line(frames: f64) {
     );
 }
 
+#[derive(Clone)]
+struct CachedShape {
+    hash: u64,
+    number: u32,
+    shape: Shape,
+}
+
 thread_local! {
-    /// The numbers of the shapes the thread named last, each at the place
-    /// its words hash to: a shape's number never changes, so the title's
-    /// creates of placed views mostly find it here, with no lock.
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The numbers of the shapes the thread named last, 2-way set-associative
+    /// with full 64-bit hash tag check before comparing the 116-byte `Shape`.
+    static SHAPE_NUMBERS: std::cell::RefCell<Vec<[Option<CachedShape>; 2]>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
@@ -640,10 +647,18 @@ fn shape_number(shape: Shape) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = shape_hash(&shape);
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
-    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((s, n))) if *s == shape => Some(*n),
-        _ => None,
+    let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
+    let known = SHAPE_NUMBERS.with_borrow_mut(|kept| {
+        let ways = kept.get_mut(set)?;
+        if let Some(c) = &ways[0] && c.hash == h && c.shape == shape {
+            return Some(c.number);
+        }
+        if let Some(c) = &ways[1] && c.hash == h && c.shape == shape {
+            let number = c.number;
+            ways.swap(0, 1);
+            return Some(number);
+        }
+        None
     });
     if known.is_some() {
         #[cfg(feature = "diagnostics")]
@@ -664,9 +679,11 @@ fn shape_number(shape: Shape) -> Option<u32> {
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
         if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_KEPT, None);
+            kept.resize_with(SHAPE_NUMBERS_SETS, || [None, None]);
         }
-        kept[at] = Some((shape, n));
+        let ways = &mut kept[set];
+        ways[1] = ways[0].take();
+        ways[0] = Some(CachedShape { hash: h, number: n, shape });
     });
     Some(n)
 }
@@ -758,17 +775,22 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
     out
 }
 
-/// A placed view's shape and its address.
-fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
-    let resource = crate::resource::placed_desc_key(resource);
-    let desc = normalize_placed_desc(unordered, desc);
+/// A placed view's shape and its address when `resource` and `desc` are already normalized.
+fn shape_of_normalized(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
     (
-        (unordered, resource, rest),
+        (unordered, *resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
+}
+
+/// A placed view's shape and its address.
+fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
+    let resource = crate::resource::placed_desc_key(resource);
+    let desc = normalize_placed_desc(unordered, desc);
+    shape_of_normalized(unordered, &resource, &desc)
 }
 
 /// The record words that name the view of placed memory at `address` with
@@ -957,6 +979,28 @@ impl Views {
         };
         [i, self.list[i as usize].1]
     }
+}
+
+/// Encodes a pre-normalized `View::Placed` into its two record words without
+/// re-normalizing `resource`/`desc` or cloning the 128-byte `View` unless the
+/// rare `VIEWS` table fallback is needed.
+fn words_for_placed_normalized(view: &View) -> [u32; 2] {
+    if let View::Placed(unordered, resource, desc) = view {
+        let (shape, address) = shape_of_normalized(*unordered, resource, desc);
+        if crate::mips::is_handle(address)
+            && let Some(shape) = shape_number(shape)
+        {
+            return mip_words(shape, address);
+        }
+        if address >> PLACED_ADDRESS_BITS == 0
+            && let Some(shape) = shape_number(shape)
+        {
+            #[cfg(feature = "diagnostics")]
+            NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return placed_words(shape, address);
+        }
+    }
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
 }
 
 /// The two words that name `view` in a record: the view itself where its
@@ -1556,6 +1600,51 @@ pub(crate) struct Record {
     pub(crate) carried: [u32; 5],
 }
 
+/// Takes a coherent snapshot of the view slot for table comparison and decoding.
+#[inline]
+pub(crate) fn record_words(handle: u64) -> [u64; 4] {
+    // SAFETY: Both arrays have the same size and every bit pattern is valid.
+    unsafe { std::mem::transmute(read_record::<8>(handle)) }
+}
+
+/// Single-read snapshot of a 32-byte view descriptor slot (`read_record::<8>`),
+/// allowing callers (`draw.rs`) to inspect carried staging bytes, staged
+/// records, and fallback views without performing 2–3 redundant seqlock reads.
+#[derive(Clone, Copy)]
+pub(crate) struct EntryRecord {
+    pub(crate) i: u32,
+    pub(crate) generation: u32,
+    pub(crate) carried: [u32; 5],
+}
+
+impl EntryRecord {
+    /// Returns the staged `Record` if this slot is not a constant buffer view.
+    #[inline]
+    pub(crate) fn staged(self) -> Option<Record> {
+        (self.generation >> KIND_SHIFT != CONSTANT).then_some(Record {
+            i: self.i,
+            generation: self.generation,
+            carried: self.carried,
+        })
+    }
+
+    /// Reconstructs the `View` for this snapshot without re-reading the slot.
+    #[inline]
+    pub(crate) fn view(self) -> Option<View> {
+        view_at(self.i, self.generation)
+    }
+}
+
+/// Reads a view slot once (`read_record::<8>`) and returns `Some(EntryRecord)`
+/// if it carries a live `VIEW_TAG`.
+pub(crate) fn read_entry(handle: u64) -> Option<EntryRecord> {
+    if handle == 0 {
+        return None;
+    }
+    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
+    (tag == VIEW_TAG).then_some(EntryRecord { i, generation, carried: [a, b, c, d, e] })
+}
+
 /// The record at `handle` (a slot of a view heap), if it names a view that
 /// is no constant buffer view (those name host memory of the draw's own):
 /// what a staged view is found by (`stage`).
@@ -1720,9 +1809,8 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = words_for_placed_normalized(&view);
+    let carried = stage::carry(&view, i, generation);
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
     // texture placed where one of the same shape was gets the record that
@@ -1734,7 +1822,8 @@ fn placed_record(handle: u64, view: View) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
-        host.remake(index, handle, host::By::Write);
+        let key = u64::from(generation) << 32 | u64::from(i);
+        host.remake_hint(index, handle, host::By::Write, key, &view);
         return;
     }
     mirror(handle, host::By::Write);

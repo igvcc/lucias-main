@@ -917,6 +917,13 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
 /// The taken buffer at `start` is no longer the GPU's (its release, or a
 /// creation that failed). False if none was taken there.
 pub(crate) fn untake(start: usize) -> bool {
+    // Fast-path: outside the live taken span (or no taken buffers at all),
+    // avoid taking the exclusive OWNED write lock on every buffer release.
+    if let Some(snap) = OWNED.fast.snapshot() {
+        if snap.taken_count == 0 || start < snap.taken_min || start >= snap.taken_max {
+            return false;
+        }
+    }
     let mut owned = OWNED.write();
     let Some(end) = owned.remove_taken(start) else { return false };
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&start);

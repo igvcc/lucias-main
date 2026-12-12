@@ -324,6 +324,10 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose dynamic-offset scalar SRV reads must use bounded per-slot raw views
+/// rather than the unbounded heap view so out-of-bounds reads return zero (#3259).
+const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -343,6 +347,8 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`BOUNDED_SCALAR_READS`].
+    pub bounded_scalar_reads: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -362,10 +368,21 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+        // Off by default (LUCIAS_CLASSIFIER_UINT=1 turns it on): with it on the
+        // tiled shadows can disappear on newer NVIDIA drivers.
+        uint_buffer: (classifier_uint()
+            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
     }
+}
+
+/// Whether the classifiers' packed tile flags are typed R32_UINT
+/// (`LUCIAS_CLASSIFIER_UINT`): off unless asked, see [`lowering_of`].
+fn classifier_uint() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LUCIAS_CLASSIFIER_UINT").is_some())
 }
 
 thread_local! {
@@ -380,6 +397,7 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            bounded_scalar_reads: false,
             uint_buffer: None,
         }) };
 }
@@ -415,6 +433,26 @@ pub(super) fn current_lowering() -> Lowering {
 /// (d3e5b737ea7cc150), whose APPROXIMATE local-waves form also leaves early-outs out, chose
 /// another form with it and stays as it was.
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
+
+/// Tiled shadow programs whose stripped forms can drop the cautious stall-guard half
+/// (`ir::loops_open`) so they stay in Wave32 instead of falling back to approximate waves,
+/// while CS_TransmissionVolumetrics_Tiled keeps the guard.
+pub(super) const LOOPS_OPEN: &[u64] = &[
+    0xd7db57731ada919b,
+    0xb4b0427232707598,
+    0xabd7a22106898c66,
+    0xf133e35efed2a48a,
+    0x20b78ee12ecdb57d,
+    0xce79e9eba7ae0348,
+    0xfa0bd10a35bfef3c,
+    0x922e1d0ee1e19a85,
+    0xbe6ce5d849d51127,
+];
+
+/// Whether the program in `c` is one of [`LOOPS_OPEN`].
+pub(super) fn loops_open(c: &Container) -> bool {
+    LOOPS_OPEN.contains(&hash(c))
+}
 
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
 pub(super) fn stripped_gone(c: &Container) -> bool {
@@ -503,7 +541,16 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let l = lowering_of(h);
     if l != Lowering::default() {
         let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+            alike,
+            halves,
+            batch,
+            counted,
+            chosen_samplers,
+            own_barriers,
+            ordered_views,
+            exchanged_adds,
+            bounded_scalar_reads,
+            uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -518,6 +565,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        if bounded_scalar_reads {
+            f.u64(9);
+        }
         if let Some((user_data, dword)) = uint_buffer {
             f.u64(8);
             f.u64(u64::from(user_data));
@@ -596,7 +646,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 12] = [
+        let tables: [(&str, Vec<u64>); 14] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -608,7 +658,9 @@ mod tests {
             ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();

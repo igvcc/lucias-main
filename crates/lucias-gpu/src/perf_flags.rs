@@ -84,6 +84,26 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_targeted_buf_uav() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LUCIAS_TARGETED_BUF_UAV",
+        "targeted per-resource buffer UAV and clamp barriers",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_rt_live_slab() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LUCIAS_RT_LIVE_SLAB",
+        "GPU-mapped live bottom-level RT instance table slab",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

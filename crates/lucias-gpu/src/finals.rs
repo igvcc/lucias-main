@@ -734,43 +734,102 @@ pub(crate) fn refresh(
     if !touches(from, to) {
         return None;
     }
+    #[cfg(feature = "diagnostics")]
     let finals = overlapping(&finals().map, from, to);
+    #[cfg(not(feature = "diagnostics"))]
+    let finals: Vec<(usize, usize, u64)> = {
+        let map = &finals().map;
+        map.range(..to)
+            .rev()
+            .take_while(|(_, f)| f.end > from)
+            .map(|(_, f)| (f.start, f.end, f.generation))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    };
     if finals.is_empty() {
         return None;
     }
     let mut plain = Vec::new();
+    #[cfg(feature = "diagnostics")]
     let mut upload: Vec<(usize, usize, &Arc<Final>)> = Vec::new();
+    #[cfg(not(feature = "diagnostics"))]
+    let mut upload: Vec<(usize, usize, usize, u64)> = Vec::new();
     #[cfg(feature = "diagnostics")]
     let mut passed: Vec<&Arc<Final>> = Vec::new();
     #[cfg(feature = "diagnostics")]
     let mut skipped = [0usize; CLASSES];
     {
         let mut h = held.lock();
-        // Entries of ranges no longer final, inside what is asked: gone.
-        h.retain(|&start, (generation, _)| {
-            !(from <= start && start < to)
-                || finals.iter().any(|f| f.start == start && f.generation == *generation)
-        });
+        // Entries of ranges no longer final, inside `[from, to)`: gone.
+        let mut stale: Vec<usize> = Vec::new();
+        for (&start, &(generation, _)) in h.range(from..to) {
+            #[cfg(feature = "diagnostics")]
+            let alive = finals.iter().any(|f| f.start == start && f.generation == generation);
+            #[cfg(not(feature = "diagnostics"))]
+            let alive = finals.iter().any(|&(fs, _, fg)| fs == start && fg == generation);
+            if !alive {
+                stale.push(start);
+            }
+        }
+        for start in stale {
+            h.remove(&start);
+        }
         let mut at = from;
         for f in &finals {
-            let (a, b) = (f.start.max(from), f.end.min(to));
+            #[cfg(feature = "diagnostics")]
+            let (f_start, f_end, f_gen) = (f.start, f.end, f.generation);
+            #[cfg(not(feature = "diagnostics"))]
+            let (f_start, f_end, f_gen) = *f;
+            let (a, b) = (f_start.max(from), f_end.min(to));
             if at < a {
                 plain.push((at, a));
             }
-            let entry = h.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
-            if entry.0 != f.generation {
-                *entry = (f.generation, Vec::new());
+            let entry = h.entry(f_start).or_insert_with(|| (f_gen, Vec::new()));
+            if entry.0 != f_gen {
+                *entry = (f_gen, Vec::new());
             }
-            let wanted = missing(&entry.1, a, b);
+            // Stream missing sub-intervals directly into `upload` without
+            // allocating a temporary `Vec` per final range.
+            let mut cur = a;
             #[cfg(feature = "diagnostics")]
-            {
-                let taking: usize = wanted.iter().map(|r| r.1 - r.0).sum();
-                if taking < b - a {
-                    skipped[f.class as usize] += b - a - taking;
-                    passed.push(f);
+            let mut taking = 0usize;
+            for &(x, y) in &entry.1 {
+                if y <= cur {
+                    continue;
+                }
+                if x >= b {
+                    break;
+                }
+                if x > cur {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        taking += x - cur;
+                        upload.push((cur, x, f));
+                    }
+                    #[cfg(not(feature = "diagnostics"))]
+                    upload.push((cur, x, f_start, f_gen));
+                }
+                cur = y.min(b);
+                if cur >= b {
+                    break;
                 }
             }
-            upload.extend(wanted.into_iter().map(|(x, y)| (x, y, f)));
+            if cur < b {
+                #[cfg(feature = "diagnostics")]
+                {
+                    taking += b - cur;
+                    upload.push((cur, b, f));
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                upload.push((cur, b, f_start, f_gen));
+            }
+            #[cfg(feature = "diagnostics")]
+            if taking < b - a {
+                skipped[f.class as usize] += b - a - taking;
+                passed.push(f);
+            }
             at = b;
         }
         if at < to {
@@ -778,13 +837,39 @@ pub(crate) fn refresh(
         }
     }
     let mut copied = 0;
-    for &(a, b, f) in &upload {
-        copied += copy(a, b);
-        held.mark(f, a, b);
-        #[cfg(feature = "diagnostics")]
-        {
+    #[cfg(feature = "diagnostics")]
+    {
+        for &(a, b, f) in &upload {
+            copied += copy(a, b);
             counts::uploaded(f.class, path, b - a);
             check::taken(f);
+        }
+        if !upload.is_empty() {
+            let mut h = held.lock();
+            for &(a, b, f) in &upload {
+                let entry = h.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
+                if entry.0 != f.generation {
+                    continue;
+                }
+                merge_interval(&mut entry.1, a, b);
+            }
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = path;
+        for &(a, b, _, _) in &upload {
+            copied += copy(a, b);
+        }
+        if !upload.is_empty() {
+            let mut h = held.lock();
+            for &(a, b, f_start, f_gen) in &upload {
+                let entry = h.entry(f_start).or_insert_with(|| (f_gen, Vec::new()));
+                if entry.0 != f_gen {
+                    continue;
+                }
+                merge_interval(&mut entry.1, a, b);
+            }
         }
     }
     #[cfg(feature = "diagnostics")]

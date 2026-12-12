@@ -56,7 +56,13 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn lucias_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn lucias_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        high_rt_priority: i32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn lucias_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -103,7 +109,9 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    lucias_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    let high_rt = i32::from(crate::residency::enabled());
+                    lucias_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, high_rt, &mut allocator)
+                        .ok()?;
                     lucias_d3d12ma_spares(allocator, SPARES.load(Ordering::Relaxed));
                     Ok(Allocator(allocator))
                 })()
@@ -342,6 +350,7 @@ mod tests {
                 device.as_raw(),
                 adapter.as_raw(),
                 TEST_BLOCK,
+                0,
                 &mut allocator,
             )
             .ok()

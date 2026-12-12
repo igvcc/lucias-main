@@ -728,6 +728,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    // Allocate and zero-initialize outside `MIPS` mutex so 4-16 MiB page faults
+    // do not stall DirectStorage workers or render threads contending on `MIPS`.
+    let memory = Memory::zeroed(len as usize);
+    let at = memory.at;
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -779,8 +783,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
-        let at = memory.at;
         m.buffers.insert(
             at as usize,
             Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
@@ -1316,14 +1318,22 @@ fn detile(
     // Each piece's footprint in the upload memory, from its start.
     let mut parts = Vec::with_capacity(pieces.len());
     let mut total = 0u64;
+    let mut last_fp: Option<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> = None;
     for &(level, slice) in &pieces {
         let Some(sub) = subresource(shape, hosted, level, slice) else {
             d.misplaced = true;
             continue;
         };
-        let Some((mut f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
-            d.misplaced = true;
-            continue;
+        let (mut f, rows, row_bytes, n) = match last_fp {
+            Some((cached_level, f, rows, row_bytes, n)) if cached_level == level => (f, rows, row_bytes, n),
+            _ => {
+                let Some(fp) = footprint(hosted.desc(), sub) else {
+                    d.misplaced = true;
+                    continue;
+                };
+                last_fp = Some((level, fp.0, fp.1, fp.2, fp.3));
+                fp
+            }
         };
         total = total.next_multiple_of(PLACEMENT);
         f.Offset = total;
@@ -1849,14 +1859,14 @@ impl<T: StoreTexture> Store<T> {
             self.trim_to_limit(frame);
             return;
         };
-        if crate::cardmem::vram_pressure(f) {
+        if crate::cardmem::vram_pressure(f) || crate::cardmem::at_emergency_budget(f) {
             static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 tracing::warn!(
                     used_mb = f.used >> 20,
                     budget_mb = f.budget >> 20,
                     kept_mb = self.kept_bytes >> 20,
-                    "LUCIAS_VRAM_GUARD: >=88% VRAM budget, flushing kept mip cache to prevent RAM spill"
+                    "VRAM guard/emergency: flushing kept mip cache to prevent WDDM eviction"
                 );
             }
             self.limit = 0;
@@ -2135,9 +2145,20 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// The store's look at the card's memory once per frame (`Host::mips_send`):
+/// avoids acquiring the global `MIPS` mutex on every split submission within
+/// the same frame.
+///
+/// NOTE: Do NOT call `ID3D12Device1::SetResidencyPriority` on `Hosted::made()`
+/// resources — they are placed resources (`CreatePlacedResource` inside D3D12MA
+/// heaps), and the D3D12 spec forbids `SetResidencyPriority` on placed resources
+/// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
 pub(crate) fn submission() {
+    static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
+        return;
+    }
     with_mips(|m| m.store.trim());
 }
 

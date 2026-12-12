@@ -122,9 +122,19 @@ pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler di
 
 /// Whether the card's time is summed by what ran (`LUCIAS_CARD_TIMES` on;
 /// `"0"`, `"off"`, `"false"`, `"no"`, or whitespace-only values are off).
+#[inline(always)]
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    times_init(&ON)
+}
+
+#[cold]
+#[inline(never)]
+fn times_init(on: &OnceLock<bool>) -> bool {
+    *on.get_or_init(|| {
         std::env::var("LUCIAS_CARD_TIMES").is_ok_and(|value| {
             !matches!(
                 value.trim().to_ascii_lowercase().as_str(),

@@ -255,18 +255,27 @@ fn spawn_self_emulator(
     cmd.env("LUCIAS_COPY_MEMO", "1");
     cmd.env("LUCIAS_HEAP_COALESCE_GAP", "4096");
     cmd.env("LUCIAS_DISPLAY_MODE", "borderless");
-    cmd.env("LUCIAS_KEPT_MIPS_MB", cfg.kept_mips_mb.to_string());
+    let kept_mips_mb = if hw.vram_mb >= 7500 && cfg.vram_guard {
+        cfg.kept_mips_mb.max(96)
+    } else {
+        cfg.kept_mips_mb
+    };
+    cmd.env("LUCIAS_KEPT_MIPS_MB", kept_mips_mb.to_string());
     cmd.env("LUCIAS_PIPELINE_WAIT_MS", "8");
     cmd.env("LUCIAS_KEEP_WORLD_LOAD", "1");
     cmd.env("LUCIAS_XMA_PRIORITY", "2");
     cmd.env("LUCIAS_VRAM_GUARD", if cfg.vram_guard { "1" } else { "0" });
-    let effective_place_pct = if is_series_s { cfg.place_pct.min(74) } else { cfg.place_pct };
+    let effective_place_pct = if is_series_s { cfg.place_pct.min(66) } else { cfg.place_pct };
     cmd.env("LUCIAS_PLACE_PCT", effective_place_pct.to_string());
     cmd.env("LUCIAS_TIMER_US", cfg.timer_us.to_string());
     cmd.env("LUCIAS_DLSS_PRESET", &cfg.dlss_preset);
+    cmd.env("LUCIAS_CARD_TIMES", "1");
 
     if is_series_s {
-        cmd.env("LUCIAS_TEXTURE_DETAIL", "2");
+        // With vram_guard active on >=7.5 GB GPUs we have ~800 MB headroom; use 1 level down
+        // for sharper textures while DynamicGovernor still steps down at >=92% VRAM.
+        let detail = if hw.vram_mb >= 7500 && cfg.vram_guard { "1" } else { "2" };
+        cmd.env("LUCIAS_TEXTURE_DETAIL", detail);
     } else {
         cmd.env("LUCIAS_RESOLUTION", "1920x1080");
         cmd.env("LUCIAS_TEXTURE_DETAIL", if hw.vram_mb >= 14000 { "0" } else { "1" });

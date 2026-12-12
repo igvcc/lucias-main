@@ -509,9 +509,7 @@ pub fn watched_ring_locked(name: usize, ring: usize, member: Option<u8>, members
 
 /// Whether `resource` is a taken buffer (its range is the GPU's).
 fn is_taken(resource: &Resource) -> bool {
-    resource.len > 0
-        && crate::regions::touches_taken(resource.memory, resource.len)
-        && crate::regions::in_taken(resource.memory, resource.len)
+    resource.len > 0 && crate::regions::in_taken(resource.memory, resource.len)
 }
 
 /// Read locks on taken buffers since the start (must be 0).
@@ -717,6 +715,7 @@ pub fn locked(lock: Lock) {
 /// it is still in the class or has already left it.
 fn lock_object_any(lock: &Lock) -> Option<std::sync::Arc<crate::bufobj::Object>> {
     lock.resource
+        .filter(|resource| resource.memory != lock.ptr)
         .and_then(|resource| crate::bufobj::at(resource.memory))
         .or_else(|| crate::bufobj::holding(lock.ptr))
 }

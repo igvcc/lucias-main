@@ -966,7 +966,11 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
-        let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
+        let native_most = if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+            s.num_frames_to_generate_max.clamp(1, 5)
+        } else {
+            1
+        };
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
@@ -1001,11 +1005,11 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     if on {
         crate::mfg::try_unlock_loaded_providers();
     }
-    // Keep Streamline's DLSS-G buffers across brief menu/cutscene pauses when FG
-    // is still wanted and VRAM has headroom; release them immediately when the
-    // user explicitly turns FG off (`wanted == 0`) or when VRAM is over budget
-    // so an 8 GB card can recover from a VRAM spill without restarting.
-    let retain_when_off = wanted != 0 && !over_budget;
+    // Keep Streamline's DLSS-G buffers across brief menu/cutscene or transient
+    // untagged transitions whenever FG is still wanted, preventing repeated
+    // 200 MB+ buffer destroy/recreate churn while VRAM is tight. Only release
+    // them when FG is turned off (`wanted == 0`).
+    let retain_when_off = wanted != 0;
     let try_set = |enable: bool, gen_count: u32| -> i32 {
         let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         options.num_frames_to_generate = gen_count.max(1);
@@ -1101,7 +1105,7 @@ pub(crate) fn after_present() {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-    if code != 0 {
+    if code != abi::RESULT_OK && code != abi::RESULT_WARN_OUT_OF_VRAM {
         return;
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);

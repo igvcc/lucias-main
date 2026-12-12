@@ -295,12 +295,31 @@ unsafe impl Send for FrameSet {}
 // SAFETY: as above.
 unsafe impl Sync for FrameSet {}
 
-#[derive(Default)]
 struct SetInner {
     slots: Vec<u32>,
     resources: Vec<ID3D12Resource>,
     /// Its views, by their place in the set (what a record carries).
     framed: Vec<Arc<Framed>>,
+    /// Tight bounding interval of all views in `framed` (`[min_from, max_to)`).
+    /// Allows `stage::changed` to skip disjoint `FrameSet`s in O(1).
+    min_from: u64,
+    max_to: u64,
+    /// Flat contiguous `(from, to, slot)` mirror of `framed` for sequential
+    /// cache-line scans in `stage::changed` without chasing `Arc<Framed>`.
+    ranges: Vec<(u64, u64, u32)>,
+}
+
+impl Default for SetInner {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            resources: Vec::new(),
+            framed: Vec::new(),
+            min_from: u64::MAX,
+            max_to: 0,
+            ranges: Vec::new(),
+        }
+    }
 }
 
 /// Sets not yet ended, now (the slots they hold are counted from
@@ -349,7 +368,15 @@ impl FrameSet {
         heap.owner[slot as usize].store(self.serial, Release);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.slots.push(slot);
+        if framed.range.0 < inner.min_from {
+            inner.min_from = framed.range.0;
+        }
+        if framed.range.1 > inner.max_to {
+            inner.max_to = framed.range.1;
+        }
+        inner.ranges.push((framed.range.0, framed.range.1, slot));
         if let Some(resource) = resource
+            && inner.resources.last().map_or(true, |r| r.as_raw() != resource.as_raw())
             && !inner.resources.iter().any(|r| r.as_raw() == resource.as_raw())
         {
             inner.resources.push(resource);
@@ -477,7 +504,7 @@ unsafe impl Send for Ended {}
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed } = std::mem::take(inner);
+        let SetInner { slots, resources, framed, .. } = std::mem::take(inner);
         SETS[2].fetch_add(1, Relaxed);
         SETS[3].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
@@ -681,18 +708,38 @@ pub(crate) fn changed(start: u64, end: u64) {
         return;
     }
     let Some(heap) = heap() else { return };
-    let sets: Vec<Arc<FrameSet>> =
-        OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
-    for set in sets {
-        let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
-        count_n(N::LookedFramed, inner.framed.len() as u64);
-        for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
-            if heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
-                moved_now();
-                count(N::Cleared);
+    thread_local! {
+        static CHANGED_SETS: std::cell::RefCell<Vec<Arc<FrameSet>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    CHANGED_SETS.with(|cell| {
+        let mut sets = cell.borrow_mut();
+        struct DrainGuard<'a>(&'a mut Vec<Arc<FrameSet>>);
+        impl Drop for DrainGuard<'_> {
+            fn drop(&mut self) {
+                self.0.clear();
             }
         }
-    }
+        let guard = DrainGuard(&mut sets);
+        {
+            let open = OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner());
+            guard.0.extend(open.iter().filter_map(Weak::upgrade));
+        }
+        for set in guard.0.iter() {
+            let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.ranges.is_empty() || inner.min_from >= end || inner.max_to <= start {
+                continue;
+            }
+            count_n(N::LookedFramed, inner.ranges.len() as u64);
+            for &(from, to, slot) in &inner.ranges {
+                if from < end && start < to
+                    && heap.owner[slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok()
+                {
+                    moved_now();
+                    count(N::Cleared);
+                }
+            }
+        }
+    });
 }
 
 /// How often a record's staged slot as [`quick`] gives it, or as [`take`]
@@ -1747,6 +1794,29 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     }
 }
 
+/// Resolves a buffer view's `(Shadow, view_addr, view_len)` inside `range`
+/// reusing the `(Shadow, (base, extent_len))` already found by
+/// `host::make_with_resolved`, falling back to `host::buffer_copy_by` only in
+/// the out-of-extent-tail edge case.
+fn resolve_buffer_made(
+    view: &View,
+    (start, end): (u64, u64),
+    pre: Option<super::host::MadeResolved>,
+) -> Option<Resolved> {
+    if let Some((shadow, (base, extent_len))) = pre
+        && let Some((at, len)) = super::host::buffer_range(view)
+        && len > 0
+        && at >= base
+        && at - base < extent_len.max(1)
+    {
+        return (base >= start && base.saturating_add(extent_len.max(1)) <= end)
+            .then_some((shadow, at, len));
+    }
+    super::host::buffer_copy_by(view)
+        .filter(|(_, (at, len))| *at >= start && at.saturating_add((*len).max(1)) <= end)
+        .map(|((copy, at, len), _)| (copy.shared(), at, len))
+}
+
 /// Makes `view`'s host view in a staging slot, as a kept view of record
 /// words `key`; what the list's entry is instead if it cannot.
 fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
@@ -1769,21 +1839,21 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     }
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts.
-    let resource = match super::host::make(&view, at) {
-        Some((resource, shift)) => {
+    let (resource, pre_resolved) = match super::host::make_with_resolved(&view, at) {
+        Some((resource, shift, pre)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             #[cfg(feature = "diagnostics")]
             if let Some(resource) = &resource {
                 crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
             }
-            resource
+            (resource, pre)
         }
         // The title's own null view: the host's null view of its kind,
         // staged like any other.
         None if null => {
             super::host::null_for(&view, at);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
-            None
+            (None, None)
         }
         None => {
             with_mine(|m| m.slots.push(slot));
@@ -1821,9 +1891,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // for a view that begins past its buffer's end, found by its own
     // range).
     let resolved = match range {
-        Some((start, end)) if buffer => super::host::buffer_copy_by(&view)
-            .filter(|(_, (at, len))| *at >= start && at.saturating_add((*len).max(1)) <= end)
-            .map(|((copy, at, len), _)| (copy.shared(), at, len)),
+        Some(r) if buffer => resolve_buffer_made(&view, r, pre_resolved),
         _ => None,
     };
     // Of a texture view, what a use of it finds it to be, as `readable`
@@ -2014,7 +2082,7 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot)) else {
+        let Some((resource, shift, pre_resolved)) = super::host::make_with_resolved(&view, cpu(heap, slot)) else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
@@ -2030,9 +2098,7 @@ impl Mine {
             drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
         }
         // As for a kept view ([`make_kept`]).
-        let resolved = super::host::buffer_copy_by(&view)
-            .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
-            .map(|((copy, at, len), _)| (copy.shared(), at, len));
+        let resolved = resolve_buffer_made(&view, range, pre_resolved);
         let framed = Framed {
             view,
             slot,

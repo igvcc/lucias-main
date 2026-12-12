@@ -89,7 +89,7 @@ unsafe extern "C" {
 /// in place is refused then ([`copy_if_installed`]) and the kernel reads.
 #[cfg(target_arch = "x86_64")]
 fn install() -> bool {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
     use windows_sys::Win32::Foundation::{
         EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS, STATUS_GUARD_PAGE_VIOLATION,
     };
@@ -123,19 +123,27 @@ fn install() -> bool {
             EXCEPTION_CONTINUE_EXECUTION
         }
     }
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    static INSTALLED: AtomicBool = AtomicBool::new(false);
-    // SAFETY: the handler reads the exception and moves only a thread that
-    // faulted on our copy instruction to that routine's failure return.
-    ONCE.call_once(|| {
-        let handle = unsafe { AddVectoredExceptionHandler(1, Some(on_fault)) };
-        let installed = registered(handle);
-        if !installed {
-            tracing::warn!("title memory reads in place: the fault handler could not be installed; every read goes through the kernel");
-        }
-        INSTALLED.store(installed, Ordering::Release);
-    });
-    INSTALLED.load(Ordering::Acquire)
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Acquire);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    fn init(on_fault: unsafe extern "system" fn(*mut EXCEPTION_POINTERS) -> i32) -> bool {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        // SAFETY: the handler reads the exception and moves only a thread that
+        // faulted on our copy instruction to that routine's failure return.
+        ONCE.call_once(|| {
+            let handle = unsafe { AddVectoredExceptionHandler(1, Some(on_fault)) };
+            let installed = registered(handle);
+            if !installed {
+                tracing::warn!("title memory reads in place: the fault handler could not be installed; every read goes through the kernel");
+            }
+            STATE.store(if installed { 2 } else { 1 }, Ordering::Release);
+        });
+        STATE.load(Ordering::Acquire) == 2
+    }
+    init(on_fault)
 }
 
 /// Whether `AddVectoredExceptionHandler` installed the handler (null: it
@@ -178,15 +186,20 @@ fn copy_if_installed(installed: bool, src: *const u8, dst: *mut u8, len: usize) 
 /// the kernel, not in place.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn below_own_stack(at: usize, len: usize) -> bool {
+    // The lowest committed address of this thread's stack (`NT_TIB.StackLimit`, at gs:[0x10]).
+    // Check `at >= committed` first (live TEB read, zero fiber-caching risk) so
+    // heap/arena reads above the stack limit skip `GetCurrentThreadStackLimits`.
+    let committed: usize;
+    // SAFETY: reads this thread's own TEB.
+    unsafe { std::arch::asm!("mov {}, gs:[0x10]", out(reg) committed, options(nostack, readonly, preserves_flags)) };
+    if at >= committed {
+        return false;
+    }
     use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
     let (mut low, mut high) = (0usize, 0usize);
     // SAFETY: plain query of this thread's stack reservation.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
-    // The lowest committed address of this thread's stack (`NT_TIB.StackLimit`, at gs:[0x10]).
-    let committed: usize;
-    // SAFETY: reads this thread's own TEB.
-    unsafe { std::arch::asm!("mov {}, gs:[0x10]", out(reg) committed, options(nostack, readonly, preserves_flags)) };
-    at < committed && at.saturating_add(len.max(1)) > low
+    at.saturating_add(len.max(1)) > low
 }
 
 /// Elsewhere there is no copy in place, so nothing is below the stack.

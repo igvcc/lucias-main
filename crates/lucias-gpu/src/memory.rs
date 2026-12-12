@@ -37,7 +37,7 @@
 //! bytes are compared on the CPU afterwards, as for any unordered access
 //! view): a dirty-page mask written by the shader would bound both.
 
-use std::collections::{HashMap, HashSet};
+use crate::host::{FastMap, FastSet};
 use std::sync::{Arc, Mutex};
 
 use lucias_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
@@ -94,7 +94,7 @@ struct Memory {
     copies: Vec<Option<Numbered>>,
     /// Numbered copies by their `Arc` (its address while numbered) and
     /// section ([`Numbered::section`]; `u64::MAX` for a whole copy).
-    by_shadow: HashMap<(usize, u64), CopyNumber>,
+    by_shadow: FastMap<(usize, u64), CopyNumber>,
     /// Zero-based copy indices given back, free.
     free: Vec<CopyNumber>,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
@@ -106,13 +106,13 @@ struct Memory {
     /// Per host view heap (by address): the first slot of its run, the
     /// hand-out whose view each slot shows (0: the null view), and
     /// `handed` when the run was last brought up to date.
-    heaps: HashMap<usize, HeapRun>,
+    heaps: FastMap<usize, HeapRun>,
     /// The frame the faults were last read in.
     frame: u64,
     /// The frame now, for `Numbered::used`.
     now: u64,
     /// Pages asked for this frame that are not the title's memory.
-    refused: HashSet<u64>,
+    refused: FastSet<u64>,
     /// Copies whose numbers were given back. Retired only after submissions
     /// that may still read them finish.
     retired: Vec<Arc<Shadow>>,
@@ -334,14 +334,14 @@ impl Memory {
             copy_numbers: vec![0; MEMORY_PAGES as usize],
             faults,
             copies: Vec::new(),
-            by_shadow: HashMap::new(),
+            by_shadow: FastMap::default(),
             free: Vec::new(),
             handed: 0,
             changes: 0,
-            heaps: HashMap::new(),
+            heaps: FastMap::default(),
             frame: u64::MAX,
             now: crate::frame::current(),
-            refused: Default::default(),
+            refused: FastSet::default(),
             retired: Vec::new(),
         })
     }
@@ -891,68 +891,51 @@ pub(crate) fn ready(
     }
     let base = run.base;
     const READ: usize = usize::MAX - 0x6d;
-    let first_read = list.first_use(READ);
-    // Each copy once per list, whichever list numbered it. The title records
-    // its lists on several threads, so a copy can be numbered by another list
-    // (or by the frame's fault notes) after this list's first dispatch: this
-    // list's shaders reach it through the directory all the same, and a copy
-    // it has not brought up to date, or not declared written, would be read
-    // as it stands and its stores never looked for. Keyed by hand-out (a
-    // number given back and handed out again is another copy), and looked
-    // over only when numbers were handed out since the list last looked.
-    // Keys: bits 63 and 62 set, then the kind in bits 61..59, apart from
-    // textures' and the others'.
-    //
-    // Not every numbered copy: not one nothing named in the last
-    // [`IDLE_FRAMES`] frames (by a root view, a constant or a fault). Before,
-    // every list with such a shader brought all of them up to date: the 1,023
-    // copies of one run, over 4 GB a list, most of the 31 GB a frame asked of
-    // the refreshes.
-    // shortcut: a shader that reaches a page of an idle copy through a
-    // pointer it read (no root view, no constant, no fault: the page has its
-    // copy) reads it as it stands; the copy is brought up to date again once
-    // something names it.
     let list_key =
         |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
     let now = m.now;
     let mut work: Vec<Work> = Vec::new();
-    for look in [Look::Refresh, Look::Declare] {
-        let wanted = match look {
-            Look::Refresh => true,
-            Look::Declare => writes,
-        };
-        if !wanted || !list.first_use(list_key(look.pass(), m.changes)) {
-            continue;
-        }
-        let count = |w: usize, bytes: u64| {
-            WHOLE[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            WHOLE[w + 1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-        };
-        if matches!(look, Look::Refresh) {
-            WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        for c in m.copies.iter().flatten() {
-            if !list.first_use(list_key(look.each(), c.id)) {
+    let first_read = list.with_first_use_batch(|first_use| {
+        let first_read = first_use(READ);
+        for look in [Look::Refresh, Look::Declare] {
+            let wanted = match look {
+                Look::Refresh => true,
+                Look::Declare => writes,
+            };
+            if !wanted || !first_use(list_key(look.pass(), m.changes)) {
                 continue;
             }
-            let (start, len) = c.span();
-            if c.used.get() + IDLE_FRAMES <= now {
-                if matches!(look, Look::Refresh) {
-                    count(W_IDLE, len);
-                }
-                continue;
-            }
+            let count = |w: usize, bytes: u64| {
+                WHOLE[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                WHOLE[w + 1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            };
             if matches!(look, Look::Refresh) {
-                count(W_REFRESHED, len);
+                WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            work.push(Work {
-                shadow: c.shadow.clone(),
-                start,
-                len,
-                look,
-            });
+            for c in m.copies.iter().flatten() {
+                if !first_use(list_key(look.each(), c.id)) {
+                    continue;
+                }
+                let (start, len) = c.span();
+                if c.used.get() + IDLE_FRAMES <= now {
+                    if matches!(look, Look::Refresh) {
+                        count(W_IDLE, len);
+                    }
+                    continue;
+                }
+                if matches!(look, Look::Refresh) {
+                    count(W_REFRESHED, len);
+                }
+                work.push(Work {
+                    shadow: c.shadow.clone(),
+                    start,
+                    len,
+                    look,
+                });
+            }
         }
-    }
+        first_read
+    });
     if first_read {
         list.keep(&m.directory.resource);
         list.keep(&m.faults.resource);
@@ -962,6 +945,10 @@ pub(crate) fn ready(
         faults: m.faults.gpu,
         base,
     };
+    // Release MEMORY before running shadow refreshes/gpu_writes (which only use
+    // cloned Arc<Shadow>s and never touch Memory); `let_go` was declared before
+    // `guard` so retired shadows still drop after unlock.
+    drop(guard);
     for w in work {
         match w.look {
             Look::Refresh => w
@@ -976,7 +963,6 @@ pub(crate) fn ready(
             }
         }
     }
-    drop(guard);
     Some(ready)
 }
 

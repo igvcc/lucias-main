@@ -35,10 +35,10 @@ fn rgba_of(t: Tone) -> Colour {
         Tone::Heading => WHITE,
         Tone::Text => TEXT_SECONDARY,
         Tone::Dim => TEXT_MUTED,
-        Tone::Value => [100, 210, 255, 255],
+        Tone::Value => [147, 197, 253, 255],
         Tone::Fixed => WARN,
         Tone::Now => TOGGLE_ON,
-        Tone::Later => [255, 159, 10, 255],
+        Tone::Later => [251, 191, 36, 255],
         Tone::Rgb([r, g, b]) => [r, g, b, 255],
     }
 }
@@ -56,9 +56,9 @@ fn raster_with(panel: &Panel, look: Look, fonts: &Fonts) -> super::Picture {
     let (width, height) = (px(w).max(1), px(h).max(1));
     let one = px(1).max(1);
     let radius = if look.border && look.margin >= 16 {
-        (16.0 * look.scale).max(4.0)
+        (12.0 * look.scale).max(4.0)
     } else {
-        (14.0 * look.scale).max(4.0)
+        (10.0 * look.scale).max(3.0)
     };
     let mut buf = vec![0u8; (width * height * 4) as usize];
     {
@@ -79,8 +79,8 @@ fn raster_with(panel: &Panel, look: Look, fonts: &Fonts) -> super::Picture {
             match &row.band {
                 Band::Title => {
                     c.rounded_top_band(0, 0, width, y1.min(height), radius, GLASS_HEADER);
-                    let div_y = y1.saturating_sub(2 * one);
-                    c.rect(one, div_y, width.saturating_sub(2 * one), 2 * one, ACCENT_BLUE);
+                    let div_y = y1.saturating_sub(one);
+                    c.rect(one, div_y, width.saturating_sub(2 * one), one, DIVIDER);
                 }
                 Band::Selected => {
                     let inset = px(look.margin / 2);

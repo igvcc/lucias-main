@@ -27,41 +27,42 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// The kinds of allocator: for direct lists (both host queues run them,
-/// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
+/// The kinds of allocator: direct lists, copy queue lists, and native compute queue lists.
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+pub(crate) const COMPUTE: usize = 2;
+const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [
+    D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMMAND_LIST_TYPE_COPY,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE,
+];
+
+/// Packed `Pooled::state` layout:
+/// - bits `0..32`: `leases` (lists recorded since reset whose recording is live)
+/// - bit `32`: `RECORDING` (one of those lists is currently recording)
+/// - bit `33`: `TAKEN` (owned by a thread's `Taken` for the current frame)
+const LEASES_MASK: u64 = 0xFFFF_FFFF;
+const LEASES_UNIT: u64 = 1;
+const RECORDING: u64 = 1 << 32;
+const TAKEN_BIT: u64 = 1 << 33;
 
 /// One allocator and what it is used for.
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
-    state: Mutex<State>,
+    state: AtomicU64,
+    /// The last frame a list was opened on it, for the counts.
+    frame: AtomicU64,
     /// When it was made ([`retire`]).
     born: Instant,
 }
 
 // SAFETY: D3D12 allocators may be used from any thread; every use of this
-// one (a list opened on it, its reset) is claimed under `state` first, so
-// two threads never use it at once.
+// one (a list opened on it, its reset) is claimed via `state` atomics first,
+// so two threads never use it at once.
 unsafe impl Send for Pooled {}
 // SAFETY: as above.
 unsafe impl Sync for Pooled {}
-
-#[derive(Default)]
-struct State {
-    /// Leases out: lists recorded from it since its reset whose recording
-    /// is not done with.
-    leases: u32,
-    /// One of those lists is recording.
-    recording: bool,
-    /// In a thread's allocators for the frame ([`Taken`]): lists may still
-    /// be opened on it.
-    taken: bool,
-    /// The last frame a list was opened on it, for the counts.
-    frame: u64,
-}
 
 impl Drop for Pooled {
     fn drop(&mut self) {
@@ -81,27 +82,20 @@ impl Lease {
     /// The list was closed: the allocator may take another list.
     pub(crate) fn closed(&self) {
         if self.recording.swap(false, Relaxed) {
-            lock(&self.pooled).recording = false;
+            self.pooled.state.fetch_and(!RECORDING, std::sync::atomic::Ordering::Release);
         }
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut state = lock(&self.pooled);
-        if *self.recording.get_mut() {
-            state.recording = false;
-        }
-        state.leases -= 1;
-        if state.leases == 0 && !state.taken {
-            drop(state);
+        let delta = LEASES_UNIT + if *self.recording.get_mut() { RECORDING } else { 0 };
+        let prev = self.pooled.state.fetch_sub(delta, std::sync::atomic::Ordering::AcqRel);
+        let next = prev - delta;
+        if (next & (LEASES_MASK | TAKEN_BIT)) == 0 {
             free(self.pooled.clone());
         }
     }
-}
-
-fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
-    pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Maximum reset command allocators kept warm per kind (`DIRECT` / `COPY`)
@@ -110,9 +104,8 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 const MAX_FREE_ALLOCATORS: usize = 32;
 
 /// Allocators reset, with no list recorded from them, by kind, each with
-/// the time it was kept. [`take`] takes the last kept, so they are in the
-/// order they were kept: the first ones waited longest.
-static FREE: Mutex<[Vec<(Arc<Pooled>, Instant)>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+/// the time it was kept (only populated when `retire()` is enabled).
+static FREE: Mutex<[Vec<(Arc<Pooled>, Option<Instant>)>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
 /// Allocators let go since the start ([`retire`]).
 static RETIRED: AtomicU64 = AtomicU64::new(0);
@@ -212,12 +205,12 @@ fn free(pooled: Arc<Pooled>) {
         return;
     }
     let kind = pooled.kind;
-    let now = Instant::now();
+    let now = retire.then(Instant::now);
     let gone = {
         let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
         free[kind].push((pooled, now));
-        let mut drained: Vec<Arc<Pooled>> = if retire {
-            let n = waited_too_long(free[kind].iter().map(|&(_, at)| at), now, IDLE);
+        let mut drained: Vec<Arc<Pooled>> = if let Some(now) = now {
+            let n = waited_too_long(free[kind].iter().filter_map(|&(_, at)| at), now, IDLE);
             free[kind].drain(..n).map(|(p, _)| p).collect()
         } else {
             Vec::new()
@@ -231,7 +224,7 @@ fn free(pooled: Arc<Pooled>) {
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 2],
+    by_kind: [Vec<Arc<Pooled>>; 3],
 }
 
 fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
@@ -316,10 +309,8 @@ impl Taken {
     fn let_go(&mut self) {
         for kind in &mut self.by_kind {
             drain_preserving_capacity(kind, |pooled| {
-                let mut state = lock(&pooled);
-                state.taken = false;
-                if state.leases == 0 {
-                    drop(state);
+                let prev = pooled.state.fetch_and(!TAKEN_BIT, std::sync::atomic::Ordering::AcqRel);
+                if (prev & LEASES_MASK) == 0 {
                     free(pooled);
                 }
             });
@@ -334,7 +325,7 @@ impl Drop for Taken {
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()] }) };
+    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()] }) };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -377,14 +368,23 @@ fn open_with<T>(
 
 /// Claims `pooled` for a list to record on, if none is recording on it.
 fn claim(pooled: &Pooled, frame: u64) -> bool {
-    let mut state = lock(pooled);
-    if state.recording {
-        return false;
+    let mut cur = pooled.state.load(std::sync::atomic::Ordering::Acquire);
+    loop {
+        if (cur & RECORDING) != 0 {
+            return false;
+        }
+        let next = (cur | RECORDING) + LEASES_UNIT;
+        match pooled.state.compare_exchange_weak(
+            cur,
+            next,
+            std::sync::atomic::Ordering::AcqRel,
+            Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
     }
-    state.recording = true;
-    state.leases += 1;
-    if state.frame != frame {
-        state.frame = frame;
+    if pooled.frame.swap(frame, Relaxed) != frame {
         COUNTS[USED].fetch_add(1, Relaxed);
     }
     true
@@ -400,14 +400,31 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
             };
-            crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
+            crate::made::at(
+                if kind == COPY {
+                    "copy command allocator"
+                } else if kind == COMPUTE {
+                    "compute command allocator"
+                } else {
+                    "command allocator"
+                },
+                0,
+            );
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, state: Mutex::default(), born: Instant::now() })
+            Arc::new(Pooled {
+                allocator,
+                kind,
+                state: AtomicU64::new(0),
+                frame: AtomicU64::new(0),
+                born: Instant::now(),
+            })
         }
     };
-    lock(&pooled).taken = taken;
+    if taken {
+        pooled.state.fetch_or(TAKEN_BIT, std::sync::atomic::Ordering::Release);
+    }
     Ok(pooled)
 }
 

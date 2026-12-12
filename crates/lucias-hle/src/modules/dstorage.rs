@@ -656,18 +656,18 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// Keeps DirectStorage decompression workers at `THREAD_PRIORITY_NORMAL` (0)
-/// so Windows never starves animation/world/map decompression behind normal-
-/// priority game or layer threads on 6-core CPUs.
+/// Keeps DirectStorage decompression workers at `THREAD_PRIORITY_BELOW_NORMAL`
+/// so streaming asset bursts never preempt Opus/XMA/DSP audio or GPU submission
+/// threads, while normal scheduling finishes decompression smoothly in the background.
 #[cfg(windows)]
 fn init_worker_priority() -> i32 {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
     };
     // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for this thread.
     unsafe {
         let current = GetCurrentThread();
-        let _ = SetThreadPriority(current, THREAD_PRIORITY_NORMAL);
+        let _ = SetThreadPriority(current, THREAD_PRIORITY_BELOW_NORMAL);
         GetThreadPriority(current)
     }
 }
@@ -1286,15 +1286,40 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // faults into the guard like the title's own writes.
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
-        let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
-            Some(data)
-        } else { None };
+        // Reuse a bounded 2 MiB thread-local scratch buffer to avoid per-read
+        // MiB heap allocations and OS zero-fill page faults.
+        if options & MEMORY_SOURCE == 0 {
+            const TLS_PLAIN_CAP: usize = 2 << 20;
+            thread_local! {
+                static TLS_PLAIN: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            return TLS_PLAIN.with(|cell| {
+                let mut data = cell.borrow_mut();
+                if data.len() < size {
+                    data.resize(size, 0);
+                }
+                let res = read_into(request, &mut data[..size])
+                    .map_err(|hr| fail(hr, "reading the plain source"))
+                    .and_then(|()| {
+                        stats::timed(Phase::Write, || {
+                            into_destination(request, into, size, |out| {
+                                out.copy_from_slice(&data[..size]);
+                                Ok(size)
+                            })
+                        })
+                        .map(|()| Served::Plain)
+                        .map_err(|hr| fail(hr, "copying"))
+                    });
+                if data.capacity() > TLS_PLAIN_CAP {
+                    data.clear();
+                    data.shrink_to_fit();
+                }
+                res
+            });
+        }
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                if let Some(data) = &bytes { out.copy_from_slice(data); }
-                else { read_into(request, out)?; }
+                read_into(request, out)?;
                 Ok(size)
             })
         })

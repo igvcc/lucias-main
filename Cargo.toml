@@ -22,6 +22,7 @@ lucias-pipeline = { path = "crates/lucias-pipeline" }
 lucias-game = { path = "crates/lucias-game" }
 lucias-menu = { path = "crates/lucias-menu" }
 lucias-tracy = { path = "crates/lucias-tracy" }
+lucias-opus = { path = "crates/lucias-opus" }
 
 # External crates
 anyhow = "1.0.104"

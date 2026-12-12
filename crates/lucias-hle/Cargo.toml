@@ -15,6 +15,7 @@ lucias-pe.workspace = true
 lucias-formats.workspace = true
 lucias-game.workspace = true
 lucias-menu.workspace = true
+lucias-opus.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true

@@ -100,6 +100,7 @@ impl ReadyBatch {
         self.0.len()
     }
 
+    #[cfg(feature = "diagnostics")]
     fn iter(&self) -> std::slice::Iter<'_, u64> {
         self.0.iter()
     }
@@ -332,13 +333,14 @@ fn finish_send(push: usize, ready: ReadyBatch, early: u64, waited_frames: u64) {
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
-    for &slot in ready.iter() {
-        // Before the push: once the pool has the slot, a view written there
-        // on another thread is made at once and must find no hold.
-        crate::texevents::slot_returning(slot);
-        crate::descriptor::view_slot_returning(slot);
+    // Before the push: once the pool has the slot, a view written there
+    // on another thread is made at once and must find no hold.
+    crate::texevents::slots_returning(&ready.0, |slot, mirrored| {
+        if !mirrored {
+            crate::descriptor::view_slot_returning(slot);
+        }
         push(slot);
-    }
+    });
 }
 
 /// Diagnostics: the host slot of the title slot at `handle` was made null;

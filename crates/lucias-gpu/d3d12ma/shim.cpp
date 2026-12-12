@@ -31,6 +31,7 @@ struct Heaps {
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
     D3D12MA::Pool* pools[3];
     UINT64 block;
+    BOOL high_rt_priority;
 };
 
 static D3D12_HEAP_FLAGS holds(int target) {
@@ -38,7 +39,8 @@ static D3D12_HEAP_FLAGS holds(int target) {
 }
 
 // The allocator and its pools of heaps of `block` bytes.
-extern "C" HRESULT lucias_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
+extern "C" HRESULT lucias_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
+                                          BOOL high_rt_priority, Heaps** heaps) {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
@@ -47,6 +49,7 @@ extern "C" HRESULT lucias_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* ada
     desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
     Heaps made = {};
     made.block = block;
+    made.high_rt_priority = high_rt_priority;
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
     for (int i = 0; SUCCEEDED(hr) && i < 3; ++i) {
         D3D12MA::POOL_DESC pool = {};
@@ -56,6 +59,9 @@ extern "C" HRESULT lucias_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* ada
         // trigger D3D12 debug layer id=1422.
         pool.HeapFlags = holds(i == 1) | (i == 1 ? D3D12_HEAP_FLAG_NONE : D3D12MA_RECOMMENDED_HEAP_FLAGS);
         pool.BlockSize = block;
+        if (i == 1 && high_rt_priority) {
+            pool.ResidencyPriority = D3D12_RESIDENCY_PRIORITY_HIGH;
+        }
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {
@@ -122,6 +128,15 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         own.ExtraHeapFlags = holds(target);
         own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
         hr = heaps->allocator->AllocateMemory(&own, info, &piece);
+        if (SUCCEEDED(hr) && target != 0 && heaps->high_rt_priority && piece->GetHeap() != nullptr) {
+            ID3D12Device1* dev1 = nullptr;
+            if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dev1)))) {
+                ID3D12Pageable* pageable = piece->GetHeap();
+                D3D12_RESIDENCY_PRIORITY prio = D3D12_RESIDENCY_PRIORITY_HIGH;
+                dev1->SetResidencyPriority(1, &pageable, &prio);
+                dev1->Release();
+            }
+        }
         *how = 2;
     } else {
         D3D12MA::ALLOCATION_DESC in = {};

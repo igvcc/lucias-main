@@ -81,8 +81,9 @@
 //! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
+    D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -94,16 +95,20 @@ pub(crate) const SYNC_ALL: u32 = 0x1;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
+const SYNC_RESOLVE: u32 = 0x400;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
+const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
+const ACCESS_RESOLVE_DEST: u32 = 0x1000;
+const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
@@ -197,6 +202,16 @@ const _: () = assert!(size_of::<Global>() == size_of::<D3D12_GLOBAL_BARRIER>());
 const _: () = assert!(size_of::<Texture>() == size_of::<D3D12_TEXTURE_BARRIER>());
 const _: () = assert!(size_of::<Texture>() == size_of::<TextureRecord>());
 
+#[repr(C)]
+struct Buffer {
+    sync: [u32; 2],
+    access: [u32; 2],
+    resource: *mut core::ffi::c_void,
+    offset: u64,
+    size: u64,
+}
+const _: () = assert!(size_of::<Buffer>() == size_of::<D3D12_BUFFER_BARRIER>());
+
 /// A texture barrier on a host texture (`D3D12_TEXTURE_BARRIER`'s layout):
 /// sync, access and layout before and after, the texture (borrowed: whoever
 /// records the barrier holds it), the subresource range (an index with no
@@ -264,14 +279,25 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     (layout, access, sync)
 }
 
-/// Promote `SyncAfter = SYNC_NONE` on a non-`UNDEFINED` destination layout to
-/// `(layout, ACCESS_COMMON, SYNC_ALL)`. Multiple title command lists can be
-/// batched into a single `ExecuteCommandLists` call, and D3D12 forbids any
-/// subsequent access in the same `ExecuteCommandLists` scope after a barrier
-/// with `SyncAfter = SYNC_NONE` (debug layer id=1417).
+/// Promote `SyncAfter = SYNC_NONE` on a non-`UNDEFINED` destination layout so
+/// subsequent work in the same `ExecuteCommandLists` batch does not trigger
+/// D3D12 debug layer id=1417. Single-purpose layouts map to their exact legal
+/// `(access, sync)` pair; multi-access layouts (`COMMON`, `GENERIC_READ`,
+/// `DIRECT_GENERIC_READ`, `UNORDERED_ACCESS`, etc.) stay `(ACCESS_COMMON, SYNC_ALL)`.
 fn after_side(after: (u32, u32, u32)) -> (u32, u32, u32) {
     if after.2 == SYNC_NONE && after.0 != LAYOUT_UNDEFINED {
-        (after.0, ACCESS_COMMON, SYNC_ALL)
+        match after.0 {
+            LAYOUT_RENDER_TARGET => (after.0, ACCESS_RENDER_TARGET, SYNC_RENDER_TARGET),
+            LAYOUT_DEPTH_STENCIL_WRITE => {
+                (after.0, ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ, SYNC_DEPTH_STENCIL)
+            }
+            LAYOUT_DEPTH_STENCIL_READ => (after.0, ACCESS_DEPTH_STENCIL_READ, SYNC_DEPTH_STENCIL),
+            LAYOUT_COPY_DEST => (after.0, ACCESS_COPY_DEST, SYNC_COPY),
+            LAYOUT_COPY_SOURCE => (after.0, ACCESS_COPY_SOURCE, SYNC_COPY),
+            LAYOUT_RESOLVE_DEST => (after.0, ACCESS_RESOLVE_DEST, SYNC_RESOLVE),
+            LAYOUT_RESOLVE_SOURCE => (after.0, ACCESS_RESOLVE_SOURCE, SYNC_RESOLVE),
+            _ => (after.0, ACCESS_COMMON, SYNC_ALL),
+        }
     } else {
         after
     }
@@ -776,6 +802,29 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// Remove exact duplicate `Global` barriers in `self.kept`, and collapse
+    /// the slice to `[FULL]` whenever a full barrier is already present.
+    /// Does not OR access masks across distinct entries (preserving id=1331).
+    fn dedup_kept(&mut self) {
+        if self.kept.len() <= 1 {
+            return;
+        }
+        if self.kept.iter().any(|g| g.sync == FULL.sync && g.access == FULL.access) {
+            self.kept.clear();
+            self.kept.push(FULL);
+            return;
+        }
+        let mut write = 0usize;
+        for read in 0..self.kept.len() {
+            let g = self.kept[read];
+            if !self.kept[..write].iter().any(|k| k.sync == g.sync && k.access == g.access) {
+                self.kept[write] = g;
+                write += 1;
+            }
+        }
+        self.kept.truncate(write);
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1009,6 +1058,37 @@ impl Wait {
     }
 }
 
+/// Records the wait after an indirect-argument clamp strictly on `dst`
+/// instead of a global pipeline barrier so unrelated GPU work is not stalled.
+pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    {
+        let global = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+        list.note_op(|| format!("wait (ours, after a clamp): buffer {}", global.text()));
+        recorded(list, stats::SITE_CLAMP_AFTER);
+        crate::passes::by(stats::SITE_CLAMP_AFTER);
+    }
+    let barrier = Buffer {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        resource: dst.as_raw(),
+        offset: 0,
+        size: u64::MAX,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: (&barrier as *const Buffer).cast() },
+    };
+    // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout,
+    // `barrier` outlives the call, and `dst` is borrowed from the caller.
+    unsafe { list.list7.Barrier(&[group]) };
+}
+
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
@@ -1029,9 +1109,159 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list.
+fn compute_sync(sync: u32) -> u32 {
+    const VALID: u32 = 0x1 | 0x80 | 0x200 | 0x800 | 0x80_0000 | 0x100_0000 | 0x200_0000 | 0x400_0000 | 0x8000_0000;
+    if sync == SYNC_NONE || sync == SYNC_ALL {
+        return sync;
+    }
+    let kept = sync & VALID;
+    if kept & SYNC_ALL != 0 {
+        return SYNC_ALL;
+    }
+    if sync & !VALID != 0 {
+        kept | SYNC_COMPUTE_SHADING
+    } else {
+        kept
+    }
+}
+
+/// Sanitizes one `(sync, access)` side of a global barrier for a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list.
+fn compute_global_side(sync: u32, access: u32) -> (u32, u32) {
+    let sync = compute_sync(sync);
+    if sync == SYNC_NONE || access == ACCESS_NO_ACCESS {
+        return (sync, ACCESS_NO_ACCESS);
+    }
+    const VALID: u32 = 0x2 | 0x10 | 0x80 | 0x200 | 0x400 | 0x800 | 0x10_0000 | 0x20_0000;
+    if access == ACCESS_COMMON {
+        return (sync, ACCESS_COMMON);
+    }
+    let kept = access & VALID;
+    if kept == 0 {
+        (SYNC_NONE, ACCESS_NO_ACCESS)
+    } else {
+        (sync, kept)
+    }
+}
+
+/// Sanitizes an enhanced-barrier `D3D12_BARRIER_LAYOUT` value for a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list.
+fn compute_layout(layout: u32) -> u32 {
+    match layout {
+        LAYOUT_UNDEFINED
+        | LAYOUT_COMMON
+        | LAYOUT_GENERIC_READ
+        | LAYOUT_UNORDERED_ACCESS
+        | LAYOUT_SHADER_RESOURCE
+        | LAYOUT_COPY_SOURCE
+        | LAYOUT_COPY_DEST
+        | 24..=29 => layout,
+        16..=21 => layout + 8,
+        _ => LAYOUT_COMMON,
+    }
+}
+
+/// Sanitizes one `(sync, access, layout)` side of a texture barrier for a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (#206).
+fn compute_texture_side(sync: u32, access: u32, layout: u32) -> (u32, u32, u32) {
+    let layout = compute_layout(layout);
+    if layout == LAYOUT_UNDEFINED {
+        return (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
+    }
+    let sync = compute_sync(sync);
+    if sync == SYNC_NONE || access == ACCESS_NO_ACCESS {
+        return (sync, ACCESS_NO_ACCESS, layout);
+    }
+    let layout_mask = match layout {
+        LAYOUT_COMMON | 24 => ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_COPY_DEST | ACCESS_COPY_SOURCE,
+        LAYOUT_GENERIC_READ | 27 => ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+        LAYOUT_UNORDERED_ACCESS | 29 => ACCESS_UNORDERED_ACCESS,
+        LAYOUT_SHADER_RESOURCE | 28 => ACCESS_SHADER_RESOURCE,
+        LAYOUT_COPY_SOURCE | 25 => ACCESS_COPY_SOURCE,
+        LAYOUT_COPY_DEST | 26 => ACCESS_COPY_DEST,
+        _ => 0,
+    };
+    let is_common_layout = matches!(layout, LAYOUT_COMMON | 24);
+    if access == ACCESS_COMMON {
+        return if is_common_layout {
+            (sync, ACCESS_COMMON, layout)
+        } else {
+            (sync, layout_mask, layout)
+        };
+    }
+    let kept = access & layout_mask;
+    if kept != 0 {
+        (sync, kept, layout)
+    } else if is_common_layout {
+        (sync, ACCESS_COMMON, layout)
+    } else {
+        (SYNC_NONE, ACCESS_NO_ACCESS, layout)
+    }
+}
+
+fn sanitize_compute_global(b: &Global) -> Global {
+    let (sb, ab) = compute_global_side(b.sync[0], b.access[0]);
+    let (sa, aa) = compute_global_side(b.sync[1], b.access[1]);
+    Global { sync: [sb, sa], access: [ab, aa] }
+}
+
+fn sanitize_compute_texture(b: &Texture) -> Texture {
+    let (sb, ab, lb) = compute_texture_side(b.sync[0], b.access[0], b.layout[0]);
+    let (sa, aa, la) = compute_texture_side(b.sync[1], b.access[1], b.layout[1]);
+    Texture { sync: [sb, sa], access: [ab, aa], layout: [lb, la], ..*b }
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    // SAFETY: plain COM query on a live command list.
+    let on_compute = crate::queues::async_compute()
+        && unsafe { list7.GetType() }
+            == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if on_compute {
+        thread_local! {
+            static COMPUTE_GLOBALS: std::cell::RefCell<Vec<Global>> = const { std::cell::RefCell::new(Vec::new()) };
+            static COMPUTE_TEXTURES: std::cell::RefCell<Vec<Texture>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut g = COMPUTE_GLOBALS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        let mut t = COMPUTE_TEXTURES.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        g.clear();
+        t.clear();
+        g.extend(globals.iter().map(sanitize_compute_global));
+        t.extend(textures.iter().map(sanitize_compute_texture));
+        let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+        let mut count = 0;
+        if !g.is_empty() {
+            groups[count] = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: g.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr().cast() },
+            };
+            count += 1;
+        }
+        if !t.is_empty() {
+            groups[count] = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: t.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: t.as_ptr().cast() },
+            };
+            count += 1;
+        }
+        // SAFETY: an open compute list; `g` and `t` outlive the call,
+        // and the textures they borrow are held by the caller.
+        unsafe { list7.Barrier(&groups[..count]) };
+        g.clear();
+        t.clear();
+        if g.capacity() <= 64 {
+            COMPUTE_GLOBALS.with(|c| *c.borrow_mut() = g);
+        }
+        if t.capacity() <= 256 {
+            COMPUTE_TEXTURES.with(|c| *c.borrow_mut() = t);
+        }
+        return;
+    }
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1074,6 +1304,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.dedup_kept();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1275,16 +1506,26 @@ fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub:
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    let record = TextureRecord {
-        sync: [SYNC_ALL, SYNC_ALL],
-        access: [ACCESS_COMMON, ACCESS_COMMON],
-        layout: [state_layout(before), state_layout(after)],
-        resource,
-        sub: [subresource, 0, 0, 0, 0, 0],
-        flags: 0,
-        _pad: 0,
-    };
-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
+    title_transitions(list, &[(resource, subresource, before, after)]);
+}
+
+pub(crate) fn title_transitions(list: &HostList, items: &[(usize, u32, u32, u32)]) {
+    if items.is_empty() {
+        return;
+    }
+    let records: Vec<TextureRecord> = items
+        .iter()
+        .map(|&(resource, subresource, before, after)| TextureRecord {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+            layout: [state_layout(before), state_layout(after)],
+            resource,
+            sub: [subresource, 0, 0, 0, 0, 0],
+            flags: 0,
+            _pad: 0,
+        })
+        .collect();
+    let group = Group { kind: GROUP_TEXTURE, count: records.len() as u32, records: records.as_ptr().cast() };
     title_groups(list, 1, std::ptr::from_ref(&group).cast());
 }
 

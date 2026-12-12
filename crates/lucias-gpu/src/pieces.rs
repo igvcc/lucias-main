@@ -230,13 +230,13 @@ struct Piece {
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     kind: Kind,
     /// A program was declared to write it.
-    written: bool,
+    written: AtomicBool,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
     /// A bind was answered from it (diagnostics).
     #[cfg(feature = "diagnostics")]
-    bound: bool,
+    bound: AtomicBool,
 }
 
 impl Piece {
@@ -296,9 +296,8 @@ struct State {
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
+    /// Copies waiting for the next submission.
     copies: Vec<crate::host::CopyUp>,
-    bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
@@ -307,17 +306,27 @@ struct State {
 // SAFETY: D3D12 objects are free-threaded; the upload mapping is written
 // only by the thread that cut its range.
 unsafe impl Send for State {}
+// SAFETY: all shared reads under `STATE.read()` touch only immutable fields
+// or atomics (`Piece::written`, `Piece::bound`), never `Upload::data`.
+unsafe impl Sync for State {}
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
+static STATE: RwLock<Option<State>> = RwLock::new(None);
 /// Lock-free mirrors of `State::copies` non-empty and the earliest
 /// `State::resting` submission number so [`take`] skips `STATE` when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
-/// Signalled when a submission took what waited.
+/// Upload bytes currently in flight / queued for submission, decoupled from
+/// `STATE` so `wait_for_room` never blocks `STATE` readers or writers.
+static UPLOAD_ROOM: Mutex<u64> = Mutex::new(0);
+/// Signalled when a submission took what waited or upload room was released.
 static DRAINED: Condvar = Condvar::new();
 
-fn state() -> std::sync::MutexGuard<'static, Option<State>> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+fn state() -> std::sync::RwLockWriteGuard<'static, Option<State>> {
+    STATE.write().unwrap_or_else(|e| e.into_inner())
+}
+
+fn state_read() -> std::sync::RwLockReadGuard<'static, Option<State>> {
+    STATE.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The host copy object of each slot (an own buffer's in each of its
@@ -735,10 +744,10 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 object,
                 bind,
                 kind,
-                written: false,
+                written: AtomicBool::new(false),
                 span,
                 #[cfg(feature = "diagnostics")]
-                bound: false,
+                bound: AtomicBool::new(false),
             },
         );
         for part in system / REACH..=(system + len.max(1) - 1) / REACH {
@@ -813,7 +822,8 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        drop(g);
+        release_room(len as u64);
         return;
     };
     let (to, offset_in) = to;
@@ -831,27 +841,31 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
 /// Waits, if upload bytes over the bound wait for a submission, until one
 /// took them (at most a second, counted); then counts `len` with them.
 fn wait_for_room(len: u64) {
-    let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
-    if busy(&g) {
+    let mut room = UPLOAD_ROOM.lock().unwrap_or_else(|e| e.into_inner());
+    let busy = |bytes: u64| bytes > 0 && bytes + len > MOST;
+    if busy(*room) {
         add(WAITS, 1);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while busy(&g) {
+        while busy(*room) {
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 add(WAIT_TIMEOUTS, 1);
                 break;
             }
-            g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+            room = DRAINED.wait_timeout(room, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
+    *room += len;
 }
 
 fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
+    if len == 0 {
+        return;
     }
+    let mut room = UPLOAD_ROOM.lock().unwrap_or_else(|e| e.into_inner());
+    *room = room.saturating_sub(len);
+    drop(room);
+    DRAINED.notify_all();
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
@@ -867,14 +881,13 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let settled_drop = s.settle();
     let copies = std::mem::take(&mut s.copies);
     HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
     drop(g);
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
-    if had != 0 {
-        DRAINED.notify_all();
+    let taken_bytes: u64 = copies.iter().map(|c| c.len).sum();
+    if taken_bytes != 0 {
+        release_room(taken_bytes);
     }
     copies
 }
@@ -887,18 +900,17 @@ pub(crate) fn filled(system: usize, len: usize) {
         return;
     }
     let found: Vec<(u64, u64, usize, usize, u64)> = {
-        let mut g = state();
-        let Some(s) = g.as_mut() else { return };
+        let g = state_read();
+        let Some(s) = g.as_ref() else { return };
         let (a, b) = (system, system + len);
         let meeting = s.meeting(a, b);
         meeting
             .into_iter()
             .filter_map(|address| {
-                let p = s.pieces.get_mut(&address)?;
+                let p = s.pieces.get(&address)?;
                 #[cfg(feature = "diagnostics")]
-                if p.bound {
+                if p.bound.swap(false, Relaxed) {
                     add(FILLED_BOUND, 1);
-                    p.bound = false;
                 }
                 let from = a.max(p.system);
                 let to = b.min(p.system + p.used);
@@ -942,11 +954,10 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     #[cfg(feature = "diagnostics")]
     {
         ANSWERED.note(std::panic::Location::caller(), 1);
-        if let Some(s) = state().as_mut()
-            && let Some(address) = s.at(address).map(|(a, _)| *a)
-            && let Some(p) = s.pieces.get_mut(&address)
+        if let Some(s) = state_read().as_ref()
+            && let Some((_, p)) = s.at(address)
         {
-            p.bound = true;
+            p.bound.store(true, Relaxed);
         }
     }
     shadow
@@ -970,7 +981,7 @@ pub fn system(address: u64) -> Option<u64> {
     if !holds(address, 1) {
         return None;
     }
-    let g = state();
+    let g = state_read();
     let (a, p) = g.as_ref()?.at(address)?;
     Some(p.system as u64 + (address - a))
 }
@@ -1003,13 +1014,13 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     if !holds(at, len) {
         return at;
     }
-    let g = state();
+    let g = state_read();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
         return at;
     };
     add(READS + reader as usize, 1);
-    if p.written {
+    if p.written.load(Ordering::Acquire) {
         add(READS_WRITTEN + reader as usize, 1);
     }
     p.system as u64 + (at - a)
@@ -1022,12 +1033,12 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
     if !holds(at, len) {
         return Some(at);
     }
-    let g = state();
+    let g = state_read();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
         return Some(at);
     };
-    if p.written {
+    if p.written.load(Ordering::Acquire) {
         return None;
     }
     add(READS + reader as usize, 1);
@@ -1039,14 +1050,13 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
 /// Counted by asker, kind and bind.
 #[track_caller]
 pub(crate) fn gpu_written(address: u64, len: u64) {
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    let Some(a) = s.at(address).map(|(a, _)| *a) else {
+    let g = state_read();
+    let Some(s) = g.as_ref() else { return };
+    let Some((_, p)) = s.at(address) else {
         add(WRITES_NO_PIECE, 1);
         return;
     };
-    let Some(p) = s.pieces.get_mut(&a) else { return };
-    p.written = true;
+    p.written.store(true, Ordering::Release);
     #[cfg(feature = "diagnostics")]
     {
         WRITERS.note(std::panic::Location::caller(), 1);
@@ -1108,7 +1118,7 @@ pub(crate) fn ours(at: usize, len: usize, kind: Ours) {
     if RANGE[1].load(Relaxed) == 0 || !crate::pager::in_arena(at, len.max(1)) {
         return;
     }
-    let meets = state().as_ref().is_some_and(|s| !s.meeting(at, at + len.max(1)).is_empty());
+    let meets = state_read().as_ref().is_some_and(|s| !s.meeting(at, at + len.max(1)).is_empty());
     if meets {
         add(OURS + kind as usize, 1);
     }
@@ -1123,7 +1133,7 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
         return None;
     }
-    let g = state();
+    let g = state_read();
     let s = g.as_ref()?;
     let Some(&address) = s.by_object.get(&object) else {
         add(ALIAS_NO_PIECE, 1);
@@ -1143,7 +1153,7 @@ pub(crate) fn header(header: u64, vb: u64) {
     if !holds(vb, 1) {
         return;
     }
-    let g = state();
+    let g = state_read();
     let Some(s) = g.as_ref() else { return };
     let same = match (s.at(header), s.at(vb)) {
         (Some((a, _)), Some((b, _))) => a == b,

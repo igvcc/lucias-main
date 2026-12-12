@@ -899,10 +899,20 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LUCIAS_DLSS_PRESET`: a letter or the number), else M.
+/// The preset asked (`LUCIAS_DLSS_PRESET`: a letter or the number).
+/// When unset/blank: preset E (5, ~0.47 ms CNN) on <10 GiB cards (saves ~100 MiB VRAM
+/// and ~2-3 ms/frame vs Transformer M on 8 GB GPUs), else preset M.
 /// Read once, at NGX's start: a value it does not know is said once.
 fn preset() -> u32 {
     let value = std::env::var("LUCIAS_DLSS_PRESET").ok();
+    let trimmed = value.as_deref().unwrap_or("").trim();
+    if trimmed.is_empty() {
+        const PRESET_E: u32 = 5;
+        if crate::cardmem::residency_budget().is_some_and(|b| b < 10 << 30) {
+            return PRESET_E;
+        }
+        return PRESET_M;
+    }
     parse_preset(value.as_deref()).unwrap_or_else(|v| {
         tracing::warn!(
             "LUCIAS_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
@@ -1686,8 +1696,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut made_here = false;
         let (feature, old) = {
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-            // With no exposure texture the feature finds the exposure.
-            let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+            // With no exposure texture the feature finds the exposure, unless
+            // `LUCIAS_DLSS_NO_AUTO_EXPOSURE=1` is set to prevent double
+            // auto-exposure brightness pulsing on top of the title's own eye
+            // adaptation. Off by default; read once.
+            let no_auto_exposure = {
+                static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *FLAG.get_or_init(|| {
+                    std::env::var("LUCIAS_DLSS_NO_AUTO_EXPOSURE")
+                        .map(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+                        .unwrap_or(false)
+                })
+            };
+            let auto_exposure =
+                !no_auto_exposure && (ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none());
             let fits = slot.as_ref().is_some_and(|f| {
                 f.output == upscale
                     && render[0] <= f.render[0]

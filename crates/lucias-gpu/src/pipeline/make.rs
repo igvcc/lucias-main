@@ -68,20 +68,18 @@ impl MadeSlot {
         Ok(())
     }
 
-    fn evict(&self) -> bool {
+    fn evict(&self) -> Option<Arc<HostPipeline>> {
         let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
         if matches!(*guard, Some(Some(_))) {
-            *guard = None;
-            true
+            guard.take().flatten()
         } else {
-            false
+            None
         }
     }
 }
 
 struct LruEntry {
     pending: std::sync::Weak<Pending>,
-    last_frame: u64,
 }
 
 static LRU_ENTRIES: Mutex<Vec<LruEntry>> = Mutex::new(Vec::new());
@@ -96,64 +94,82 @@ fn lru_record(p: &Arc<Pending>, frame: u64) {
         return;
     }
     let prev = p.last_lru_frame.load(Ordering::Relaxed);
-    if prev != u64::MAX && frame.saturating_sub(prev) < 16 {
+    if prev != frame {
+        p.last_lru_frame.store(frame, Ordering::Relaxed);
+    }
+    if p.lru_registered.load(Ordering::Acquire) {
         return;
     }
-    if p.last_lru_frame
-        .compare_exchange(prev, frame, Ordering::Relaxed, Ordering::Relaxed)
-        .is_err()
-    {
-        return;
+    if !p.lru_registered.swap(true, Ordering::AcqRel) {
+        let mut entries = LRU_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+        entries.push(LruEntry { pending: Arc::downgrade(p) });
     }
-    let mut entries = LRU_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
-    let ptr = Arc::as_ptr(p);
-    if let Some(e) = entries.iter_mut().find(|e| e.pending.as_ptr() == ptr) {
-        e.last_frame = e.last_frame.max(frame);
-        return;
-    }
-    entries.push(LruEntry {
-        pending: Arc::downgrade(p),
-        last_frame: frame,
-    });
 }
 
 fn lru_evict_cold(target_keep: usize, current_frame: u64) {
-    let mut entries = LRU_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
-    entries.retain(|e| e.pending.strong_count() > 0);
-    if entries.len() <= target_keep {
-        return;
-    }
-    entries.sort_by_key(|e| e.last_frame);
-    let mut excess = entries.len().saturating_sub(target_keep);
-    let mut evicted = 0usize;
-    let mut i = 0usize;
-    while i < entries.len() && excess > 0 {
-        // Never evict PSOs touched in the last 120 frames (~4 s at 30 FPS).
-        if current_frame.saturating_sub(entries[i].last_frame) < 120 {
-            i += 1;
-            continue;
+    let mut dropped_psos: Vec<Arc<HostPipeline>> = Vec::new();
+    let evicted = {
+        let mut entries = LRU_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|e| e.pending.strong_count() > 0);
+        if entries.len() <= target_keep {
+            return;
         }
-        if let Some(p) = entries[i].pending.upgrade()
-            && p.made.evict()
-        {
-            p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
-            p.last_lru_frame.store(u64::MAX, Ordering::Relaxed);
-            evicted += 1;
-            excess -= 1;
-            entries.swap_remove(i);
-            continue;
+        // Snapshot each entry's lock-free `last_lru_frame` for true oldest-first sorting.
+        let mut ranked: Vec<(u64, usize)> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let lf = e
+                    .pending
+                    .upgrade()
+                    .map_or(0, |p| p.last_lru_frame.load(Ordering::Relaxed));
+                (lf, i)
+            })
+            .collect();
+        ranked.sort_unstable_by_key(|&(lf, _)| lf);
+        let mut excess = entries.len().saturating_sub(target_keep);
+        let mut remove = vec![false; entries.len()];
+        let mut evicted = 0usize;
+        for (lf, idx) in ranked {
+            if excess == 0 {
+                break;
+            }
+            // Never evict PSOs touched in the last 120 frames (~4 s at 30 FPS).
+            if lf != u64::MAX && current_frame.saturating_sub(lf) < 120 {
+                continue;
+            }
+            if let Some(p) = entries[idx].pending.upgrade()
+                && let Some(pso) = p.made.evict()
+            {
+                p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                p.last_lru_frame.store(u64::MAX, Ordering::Relaxed);
+                p.lru_registered.store(false, Ordering::Release);
+                dropped_psos.push(pso);
+                remove[idx] = true;
+                evicted += 1;
+                excess -= 1;
+            }
         }
-        i += 1;
-    }
-    if evicted > 0 {
-        EVICTED_PSOS.fetch_add(evicted as u64, Ordering::Relaxed);
-        tracing::debug!(
-            evicted,
-            kept = entries.len(),
-            total_evicted = EVICTED_PSOS.load(Ordering::Relaxed),
-            "pipelines: LRU evicted cold graphics PSOs"
-        );
-    }
+        if evicted > 0 {
+            let mut idx = 0usize;
+            entries.retain(|_| {
+                let keep = !remove[idx];
+                idx += 1;
+                keep
+            });
+            EVICTED_PSOS.fetch_add(evicted as u64, Ordering::Relaxed);
+            tracing::debug!(
+                evicted,
+                kept = entries.len(),
+                total_evicted = EVICTED_PSOS.load(Ordering::Relaxed),
+                "pipelines: LRU evicted cold graphics PSOs"
+            );
+        }
+        evicted
+    };
+    // Drop COM ID3D12PipelineState handles outside `LRU_ENTRIES` and `MadeSlot` locks.
+    let _ = evicted;
+    drop(dropped_psos);
 }
 
 pub(crate) struct Pending {
@@ -191,6 +207,8 @@ pub(crate) struct Pending {
     base: Option<Arc<Pending>>,
     /// Whether this pipeline's key has been registered in `BY_KEY_WARM`.
     pair_registered: AtomicBool,
+    /// Whether this pipeline is currently registered in `LRU_ENTRIES`.
+    lru_registered: AtomicBool,
     /// Last frame synced to `LRU_ENTRIES` (`u64::MAX` = never / evicted).
     last_lru_frame: AtomicU64,
     /// Last frame `note_warm_pair_and_rehydrate` ran for this pipeline.
@@ -230,6 +248,7 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             base: None,
             pair_registered: AtomicBool::new(false),
+            lru_registered: AtomicBool::new(false),
             last_lru_frame: AtomicU64::new(u64::MAX),
             last_warm_frame: AtomicU64::new(u64::MAX),
         }
@@ -254,6 +273,7 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
             pair_registered: AtomicBool::new(false),
+            lru_registered: AtomicBool::new(false),
             last_lru_frame: AtomicU64::new(u64::MAX),
             last_warm_frame: AtomicU64::new(u64::MAX),
         }
@@ -272,6 +292,27 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self) {
+        self.catch_make(|| self.make_inner());
+    }
+
+    /// A translator panic must not kill a worker or leave WAITING permanently elevated.
+    /// The caller still accounts for this pipeline after this returns.
+    fn catch_make(&self, make: impl FnOnce()) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).is_ok() {
+            return;
+        }
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let unavailable = if self.made.is_some() {
+            false
+        } else {
+            self.made.set(None).is_ok()
+        };
+        done.notify_all();
+        tracing::error!(pipeline = %self.key, unavailable, "pipeline: making panicked");
+    }
+
+    fn make_inner(&self) {
         if self.made.is_some() {
             return;
         }
@@ -766,11 +807,11 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
-static WARM_PAIRS: std::sync::LazyLock<Mutex<HashMap<String, Vec<String>>>> =
+static WARM_PAIRS: std::sync::LazyLock<Mutex<HashMap<Arc<str>, Vec<Arc<str>>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-static BY_KEY_WARM: std::sync::LazyLock<Mutex<HashMap<String, std::sync::Weak<Pending>>>> =
+static BY_KEY_WARM: std::sync::LazyLock<Mutex<HashMap<Arc<str>, std::sync::Weak<Pending>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-static LAST_PLAY_KEY: Mutex<Option<String>> = Mutex::new(None);
+static LAST_PLAY_KEY: Mutex<Option<Arc<str>>> = Mutex::new(None);
 static LAST_FRAME_US: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn note_frame_duration_us(us: u64) {
@@ -785,7 +826,7 @@ fn register_pair_key(p: &Arc<Pending>) {
         BY_KEY_WARM
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(p.key.clone(), Arc::downgrade(p));
+            .insert(Arc::from(p.key.as_str()), Arc::downgrade(p));
     }
 }
 
@@ -796,22 +837,29 @@ fn note_warm_pair_and_rehydrate(p: &Arc<Pending>, frame: u64) {
     if p.last_warm_frame.swap(frame, Ordering::Relaxed) == frame {
         return;
     }
-    let key = &p.key;
+    let key = p.key.as_str();
     {
         let mut prev_guard = LAST_PLAY_KEY.lock().unwrap_or_else(|e| e.into_inner());
+        let same_as_prev = prev_guard.as_deref() == Some(key);
         if let Some(prev) = prev_guard.as_ref()
-            && prev != key
+            && prev.as_ref() != key
         {
             let mut pairs = WARM_PAIRS.lock().unwrap_or_else(|e| e.into_inner());
-            let list = pairs.entry(prev.clone()).or_default();
-            if !list.contains(key) && list.len() < 8 {
-                list.push(key.clone());
+            if let Some(list) = pairs.get_mut(prev) {
+                if list.len() < 8 && !list.iter().any(|k| k.as_ref() == key) {
+                    list.push(Arc::from(key));
+                }
+            } else {
+                pairs.insert(Arc::clone(prev), vec![Arc::from(key)]);
             }
         }
-        *prev_guard = Some(key.clone());
+        if !same_as_prev {
+            *prev_guard = Some(Arc::from(key));
+        }
     }
-    // Auto-pause background rehydration under runtime misses or > 26 ms frame pressure.
-    if IN_WAIT.load(Ordering::Relaxed) > 0
+    // Skip rehydration lookups if no PSOs have been evicted yet, or under frame pressure.
+    if EVICTED_PSOS.load(Ordering::Relaxed) == 0
+        || IN_WAIT.load(Ordering::Relaxed) > 0
         || HERE_NOW.load(Ordering::Relaxed) > 0
         || LAST_FRAME_US.load(Ordering::Relaxed) > 26_000
     {
@@ -1943,12 +1991,8 @@ fn finished() {
 
 /// Starts the thread that shows the queue's progress across the top of
 /// the picture while pipelines are being made, a bar and "made / of" for
-/// the batch since the queue was last empty (while the title is held, and
-/// later for a batch of [`SHOWN_FROM`] or more), and that ends the hold.
+/// the batch while the title is held at startup.
 fn progress() {
-    /// A batch smaller than this after the hold is not shown: a handful
-    /// made in play would flash the bar.
-    const SHOWN_FROM: u64 = 10;
     let spawned = std::thread::Builder::new().name("lucias-pipelines-progress".into()).spawn(|| {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
@@ -2034,7 +2078,7 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
+            if hold && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
                 crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
             }
@@ -2051,7 +2095,7 @@ fn progress() {
 /// for a title longer than the English one ([`crate::overlay::Panel::fit`]).
 fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
+    const COLUMNS: u16 = 28;
     let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
     let title = lucias_core::i18n::text(key);
     let count = format!("{made} / {of}");
@@ -2067,7 +2111,7 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
                     Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Value },
                 ],
             },
-            Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
+            Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 2 }, spans: Vec::new() },
         ],
     }
     .fit(COLUMNS)

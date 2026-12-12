@@ -1035,6 +1035,52 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     strip(p, which)
 }
 
+/// Route both sides of a forward entry EXECZ through a single barrier. The nonempty
+/// side must reach it once, without changing EXEC. Retest the same EXEC after the
+/// meeting: neither side speculates the other side's memory accesses.
+pub(crate) fn reconverge_entry_barrier(program: &Program) -> Option<Program> {
+    let entry = program.blocks.first()?;
+    let Exit::Branch { taken, not_taken } = entry.exit else { return None };
+    let guard = entry.insts.last()?;
+    if guard.name() != "s_cbranch_execz" || !entry.preds.is_empty() { return None; }
+    // Moving the barrier does not make an SCC selected by different edges a
+    // per-thread value. Keep the original join for the wave-wide safety check.
+    if program.blocks[taken].phis.iter().any(|phi| phi.reg == Reg::Scc) { return None; }
+    let mut barriers = program.blocks.iter().enumerate().flat_map(|(block, code)| {
+        code.insts.iter().enumerate().filter(|(_, inst)| inst.name() == "s_barrier").map(move |(index, _)| (block, index))
+    });
+    let (site, index) = barriers.next()?;
+    if barriers.next().is_some() || site == 0 || site == taken { return None; }
+    let mut prefix = vec![not_taken];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(block) = prefix.pop() {
+        if block == taken { return None; }
+        if !visited.insert(block) { continue; }
+        let code = &program.blocks[block];
+        let instructions = if block == site { &code.insts[..index] } else { &code.insts };
+        if instructions.iter().any(|inst| inst.writes.iter().any(|(reg, _)| matches!(reg, Reg::S(126 | 127)))) { return None; }
+        if block != site {
+            let successors = code.exit.successors();
+            if successors.is_empty() || successors.iter().any(|&next| next <= block) { return None; }
+            prefix.extend(successors);
+        }
+    }
+    if !visited.contains(&site) || visited.iter().any(|&block| program.blocks[block].preds.iter().any(|pred| *pred != 0 && (!visited.contains(pred) || *pred == site))) { return None; }
+    let mut blocks = program.blocks.clone();
+    let meeting = blocks.len();
+    let tail = blocks[site].insts.split_off(index + 1);
+    let barrier = blocks[site].insts.pop()?;
+    let tail_offset = tail.first().map_or(barrier.machine.offset + 4, |inst| inst.machine.offset);
+    let old_exit = blocks[site].exit;
+    blocks[0].exit = Exit::Branch { taken: meeting, not_taken };
+    blocks[site].exit = Exit::Jump(meeting);
+    blocks.push(Block { offset: barrier.machine.offset, preds: Vec::new(), phis: Vec::new(), insts: vec![barrier, guard.clone()], exit: Exit::Branch { taken, not_taken: meeting + 1 } });
+    blocks.push(Block { offset: tail_offset, preds: Vec::new(), phis: Vec::new(), insts: tail, exit: old_exit });
+    for block in &mut blocks { block.phis.clear(); }
+    link(&mut blocks);
+    Some(rename(blocks, program.wave64, program.vgprs))
+}
+
 /// `p` with the branches closing the blocks of `which` left out (each with the block it
 /// goes on to): an `s_cbranch_execz` keeps its instruction as the mark of where a wave would
 /// have left ([`left`]); the other branch (an `s_cbranch_execnz` over a far jump, see
@@ -1110,6 +1156,8 @@ thread_local! {
     static STALL_GUARD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`note_still_wide`].
     static STILL_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`loops_open`].
+    static LOOPS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether [`without_skips`] leaves out the cautious half of its stall guard (the skips kept
@@ -1134,6 +1182,21 @@ pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
 /// The program translated under [`without_stall_guard`] is left at 64 lanes all the same.
 pub(crate) fn note_still_wide() {
     STILL_WIDE.set(true);
+}
+
+/// Whether [`without_skips`] leaves out the cautious half of its stall guard for the program
+/// being translated, when it also keeps its left-out branches as marks ([`gone_on`]): for the
+/// programs `emit::by_hash::LOOPS_OPEN` names ([`with_loops_open`]).
+pub(crate) fn loops_open() -> bool {
+    LOOPS_OPEN.get()
+}
+
+/// Runs `f` with [`loops_open`] for the program being translated on this thread.
+pub(crate) fn with_loops_open<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let before = LOOPS_OPEN.replace(on);
+    let r = f();
+    LOOPS_OPEN.set(before);
+    r
 }
 
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
@@ -1645,7 +1708,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         // second test (a region that reads lanes and has any loop at all) is a cautious one
         // that also holds for loops bounded by scalar counters, which end on any wave; it is
         // left out under `stall_guard_off`.
-        decided_cycle(start.clone()) || !stall_guard_off() && reads_lanes && any_cycle(start)
+        let cautious = !stall_guard_off() && !(gone_on() && loops_open()) && reads_lanes;
+        decided_cycle(start.clone()) || cautious && any_cycle(start)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {

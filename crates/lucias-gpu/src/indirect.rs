@@ -679,7 +679,11 @@ fn clamp_into_at(
 ) -> bool {
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
-        crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+        if crate::perf_flags::opt_targeted_buf_uav() {
+            crate::barriers::clamp_after(list, dst);
+        } else {
+            crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+        }
     }
     recorded
 }

@@ -212,7 +212,8 @@ const SMALL_MAX: usize = 4096;
 /// Default maximum byte gap between two small fed-heap writes that may be
 /// bridged (from CPU title memory, only when outside `cards_own`) into a single
 /// sequential staging write and `CopyBufferRegion`.
-const COALESCE_GAP: u64 = 512;
+/// Raised to 2048 B (+ 1 MiB bridged budget) to coalesce ~600 B gaps and halve copy-queue waits.
+const COALESCE_GAP: u64 = 2048;
 /// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
 const SCRATCH_CAP: usize = 4 << 20;
 /// Maximum buffered small writes. `SCRATCH_CAP` bounds the snapshotted payload
@@ -225,7 +226,7 @@ const MAX_PENDING_WRITES: usize = 8192;
 /// per-block upload staging allocation even under sparse 1-byte writes).
 const MAX_SPAN_BYTES: u64 = 256 << 10;
 /// Maximum total gap bytes bridged across one flush batch.
-const MAX_BRIDGED_GAP_BYTES: u64 = 512 << 10;
+const MAX_BRIDGED_GAP_BYTES: u64 = 1024 << 10;
 
 fn coalesce_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

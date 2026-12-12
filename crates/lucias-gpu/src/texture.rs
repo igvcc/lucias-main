@@ -151,6 +151,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
+                THROUGH_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
                 through
             }
         }
@@ -247,12 +248,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 }
 
 /// A host copy or resolve writes `resource`: its contents are on the host,
+static THROUGH_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// not in title memory, which stays as it was (a flag on the resource,
 /// `crate::resource::host_wrote`).
 pub(crate) fn host_written(resource: This) {
     let new = crate::resource::note_host_written(resource);
     // Diagnostics: where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
+    #[cfg(feature = "diagnostics")]
     if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
         // SAFETY: 56 bytes in the description's layout.
         let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
@@ -264,11 +268,13 @@ pub(crate) fn host_written(resource: This) {
                 .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
         }
     }
+    let _ = new;
 }
 
 /// The title memory of textures the host copied into, by address: bytes
 /// and description words 4, 6, 7 and 8 (width, height, layers and levels,
 /// format).
+#[cfg(feature = "diagnostics")]
 static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
     Mutex::new(std::collections::BTreeMap::new());
 
@@ -277,6 +283,7 @@ static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u3
 /// copied into ([`host_written`]). Its own host copy is not where the copy
 /// wrote: the copied texels are on the card in the other texture, and only
 /// [`alias`] brings them to this view.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
     let hit = {
         let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -307,6 +314,10 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
     }
 }
 
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+pub(crate) fn placed_in_host_written(_address: u64, _desc: &[u32; 14]) {}
+
 /// Whether the host GPU wrote `resource` by a copy or resolve
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory. `resource` is a live resource.
@@ -319,10 +330,16 @@ pub(crate) fn forget(resource: usize) {
     // Its memory may be given to other textures now (one run: most of the
     // lines of `placed_in_host_written` were views in memory a released
     // texture had held).
+    #[cfg(feature = "diagnostics")]
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    if THROUGH_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(through) = through.as_mut() {
-        through.remove(&resource);
+    if let Some(through) = through.as_mut()
+        && through.remove(&resource).is_some()
+    {
+        THROUGH_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
 }
 

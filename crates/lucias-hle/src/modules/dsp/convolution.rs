@@ -91,20 +91,33 @@ impl ConvolutionState {
 
         let n = self.num_partitions;
         let head = self.ring_head;
-        {
-            let x0 = &self.ring[head];
-            let h0 = &self.ir_partitions[0];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
-                self.fft_buf.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
+        #[cfg(target_arch = "x86_64")]
+        let used_avx2 = if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: CPUID confirmed AVX2+FMA; `Spectrum` is `#[repr(C, align(32))]`
+            // with `HALF_BINS == 1024` (exact multiple of 8).
+            unsafe { accumulate_partitions_avx2(&self.ring, &self.ir_partitions, head, n, &mut self.fft_buf) };
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let used_avx2 = false;
+        if !used_avx2 {
+            {
+                let x0 = &self.ring[head];
+                let h0 = &self.ir_partitions[0];
+                for b in 0..HALF_BINS {
+                    self.fft_buf.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
+                    self.fft_buf.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
+                }
             }
-        }
-        for k in 1..n {
-            let x_part = &self.ring[ring_slot(head, n, k)];
-            let ir_part = &self.ir_partitions[k];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
-                self.fft_buf.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
+            for k in 1..n {
+                let x_part = &self.ring[ring_slot(head, n, k)];
+                let ir_part = &self.ir_partitions[k];
+                for b in 0..HALF_BINS {
+                    self.fft_buf.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
+                    self.fft_buf.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
+                }
             }
         }
         self.ring_head = ring_next(head, n);
@@ -122,6 +135,47 @@ impl ConvolutionState {
             let g1 = gain_start + gain_step * (i1 as f32);
             output[i0] = self.fft_buf.re[CFFT_HALF + j] * IFFT_SCALE * g0;
             output[i1] = self.fft_buf.im[CFFT_HALF + j] * IFFT_SCALE * g1;
+        }
+    }
+}
+
+/// AVX2+FMA partitioned complex MAC accumulating across all `n` IR partitions
+/// in YMM registers before storing each 8-bin block once into `out`.
+///
+/// # Safety
+/// Caller must verify `avx2` and `fma` CPU features. `Spectrum` is 32-byte
+/// aligned and `HALF_BINS` is a multiple of 8.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate_partitions_avx2(
+    ring: &[Spectrum],
+    ir: &[Spectrum],
+    head: usize,
+    n: usize,
+    out: &mut Spectrum,
+) {
+    use std::arch::x86_64::*;
+    const { assert!(HALF_BINS % 8 == 0) };
+    for b in (0..HALF_BINS).step_by(8) {
+        let mut acc_re = _mm256_setzero_ps();
+        let mut acc_im = _mm256_setzero_ps();
+        for k in 0..n {
+            let x = &ring[ring_slot(head, n, k)];
+            let h = &ir[k];
+            // SAFETY: `b + 8 <= HALF_BINS` and `Spectrum` is 32-byte aligned.
+            let xr = unsafe { _mm256_load_ps(x.re.as_ptr().add(b)) };
+            let xi = unsafe { _mm256_load_ps(x.im.as_ptr().add(b)) };
+            let hr = unsafe { _mm256_load_ps(h.re.as_ptr().add(b)) };
+            let hi = unsafe { _mm256_load_ps(h.im.as_ptr().add(b)) };
+            acc_re = _mm256_fmadd_ps(xr, hr, acc_re);
+            acc_re = _mm256_fnmadd_ps(xi, hi, acc_re);
+            acc_im = _mm256_fmadd_ps(xr, hi, acc_im);
+            acc_im = _mm256_fmadd_ps(xi, hr, acc_im);
+        }
+        // SAFETY: `b + 8 <= HALF_BINS` and `out` is 32-byte aligned.
+        unsafe {
+            _mm256_store_ps(out.re.as_mut_ptr().add(b), acc_re);
+            _mm256_store_ps(out.im.as_mut_ptr().add(b), acc_im);
         }
     }
 }

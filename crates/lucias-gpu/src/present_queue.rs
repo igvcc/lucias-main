@@ -357,6 +357,7 @@ impl PresentQueue {
         };
         match (created, made) {
             (Ok(()), Some(made)) => {
+                crate::residency::set_resource(device, &made, crate::residency::Priority::Critical);
                 if let Some((earlier, _)) = plain.staging.replace((made.clone(), key)) {
                     plain.old.push(earlier);
                 }

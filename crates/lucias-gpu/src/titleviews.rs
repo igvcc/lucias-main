@@ -5,8 +5,114 @@
 //! addresses show the same bytes ([`aliases_of_block`], for the write
 //! guards).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::{LazyLock, RwLock};
+
+#[derive(Default)]
+struct PairHasher(u64);
+
+impl Hasher for PairHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.wrapping_mul(0x517cc1b727220a95).wrapping_add(u64::from(b));
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = self.0.wrapping_mul(0x517cc1b727220a95) ^ (i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = self.0.wrapping_mul(0x517cc1b727220a95) ^ i;
+    }
+}
+
+/// Inline set of block addresses showing the same section bytes: 99%+ of blocks
+/// are unaliased (`One`), avoiding ~672k per-block `BTreeSet` heap allocations.
+enum AliasSet {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl AliasSet {
+    #[inline]
+    fn insert(&mut self, addr: usize) {
+        match self {
+            AliasSet::One(existing) => {
+                if *existing != addr {
+                    let mut v = Vec::with_capacity(2);
+                    if *existing < addr {
+                        v.push(*existing);
+                        v.push(addr);
+                    } else {
+                        v.push(addr);
+                        v.push(*existing);
+                    }
+                    *self = AliasSet::Many(v);
+                }
+            }
+            AliasSet::Many(v) => {
+                if let Err(pos) = v.binary_search(&addr) {
+                    v.insert(pos, addr);
+                }
+            }
+        }
+    }
+
+    /// Removes `addr`; returns `true` when the set becomes empty.
+    #[inline]
+    fn remove(&mut self, addr: usize) -> bool {
+        match self {
+            AliasSet::One(existing) => *existing == addr,
+            AliasSet::Many(v) => {
+                if let Ok(pos) = v.binary_search(&addr) {
+                    v.remove(pos);
+                }
+                if v.len() == 1 {
+                    let sole = v[0];
+                    *self = AliasSet::One(sole);
+                    false
+                } else {
+                    v.is_empty()
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn other_count(&self, block: usize) -> usize {
+        match self {
+            AliasSet::One(a) => usize::from(*a != block),
+            AliasSet::Many(v) => v.len() - usize::from(v.binary_search(&block).is_ok()),
+        }
+    }
+
+    #[inline]
+    fn for_each_other(&self, block: usize, mut f: impl FnMut(usize)) {
+        match self {
+            AliasSet::One(a) => {
+                if *a != block {
+                    f(*a);
+                }
+            }
+            AliasSet::Many(v) => {
+                for &a in v {
+                    if a != block {
+                        f(a);
+                    }
+                }
+            }
+        }
+    }
+}
 
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
@@ -17,10 +123,12 @@ struct Views {
     /// once for the GPU, once 0x600000000 lower for its decoder), and the
     /// write guards must guard every address a block shows at
     /// ([`aliases_of_block`]).
-    by_bytes: BTreeMap<(usize, u64), BTreeSet<usize>>,
+    by_bytes: HashMap<(usize, u64), AliasSet, BuildHasherDefault<PairHasher>>,
 }
 
-static VIEWS: Mutex<Views> = Mutex::new(Views { views: BTreeMap::new(), by_bytes: BTreeMap::new() });
+static VIEWS: LazyLock<RwLock<Views>> = LazyLock::new(|| {
+    RwLock::new(Views { views: BTreeMap::new(), by_bytes: HashMap::default() })
+});
 
 /// The unit of [`Views::by_bytes`]: the write guards' block.
 const ALIAS_BLOCK: usize = 64 << 10;
@@ -36,12 +144,16 @@ impl Views {
             let key = (section, offset + (i * ALIAS_BLOCK) as u64);
             let address = at + i * ALIAS_BLOCK;
             if add {
-                self.by_bytes.entry(key).or_default().insert(address);
-            } else if let Some(set) = self.by_bytes.get_mut(&key) {
-                set.remove(&address);
-                if set.is_empty() {
-                    self.by_bytes.remove(&key);
+                match self.by_bytes.get_mut(&key) {
+                    Some(set) => set.insert(address),
+                    None => {
+                        self.by_bytes.insert(key, AliasSet::One(address));
+                    }
                 }
+            } else if let Some(set) = self.by_bytes.get_mut(&key)
+                && set.remove(address)
+            {
+                self.by_bytes.remove(&key);
             }
         }
     }
@@ -50,16 +162,17 @@ impl Views {
 /// The other addresses (block starts) whose views show the same section
 /// bytes as the block at `block` (a block start), if a view holds it.
 pub(crate) fn aliases_of_block(block: usize) -> Vec<usize> {
-    let v = views();
+    let v = views_read();
     let Some((&base, &(_, section, offset))) = v.views.range(..=block).next_back().filter(|(b, w)| **b + w.0 > block)
     else {
         return Vec::new();
     };
     let key = (section, offset + (block - base) as u64);
-    v.by_bytes
-        .get(&key)
-        .map(|set| set.iter().copied().filter(|&a| a != block).collect())
-        .unwrap_or_default()
+    let mut out = Vec::new();
+    if let Some(set) = v.by_bytes.get(&key) {
+        set.for_each_other(block, |a| out.push(a));
+    }
+    out
 }
 
 /// For each block of `[at, at + len)` (block starts, from the one `at`
@@ -74,7 +187,7 @@ pub(crate) fn aliases_of_range(
     fewer_than: usize,
     mut each: impl FnMut(usize),
 ) {
-    let v = views();
+    let v = views_read();
     let first = at / ALIAS_BLOCK;
     let end = at.saturating_add(len).div_ceil(ALIAS_BLOCK);
     // The view the last block lay in: its base and (bytes, section, offset).
@@ -94,24 +207,25 @@ pub(crate) fn aliases_of_range(
         let Some(set) = v.by_bytes.get(&(section, offset + (block - base) as u64)) else {
             continue;
         };
-        if set.len() - usize::from(set.contains(&block)) < fewer_than {
-            set.iter()
-                .copied()
-                .filter(|&a| a != block)
-                .for_each(&mut each);
+        if set.other_count(block) < fewer_than {
+            set.for_each_other(block, &mut each);
         }
     }
 }
 
-fn views() -> std::sync::MutexGuard<'static, Views> {
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner())
+fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
+    VIEWS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
+    VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
-        let mut v = views();
+        let mut v = views_write();
         if let Some(old) = v.views.insert(at, (len, section, offset)) {
             v.index(at, old, false);
         }
@@ -127,7 +241,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
-    let mut v = views();
+    let mut v = views_write();
     if v.views.is_empty() {
         return;
     }
@@ -146,7 +260,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
 /// in place). Holds only while the caller excludes changes of the mapping
 /// over the range (`crate::watch::title_memory_reading_now`).
 pub(crate) fn shown(at: usize, len: usize) -> bool {
-    let v = views();
+    let v = views_read();
     let end = at + len.max(1);
     let Some((&base, &(bytes, ..))) = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at) else {
         return false;
@@ -168,7 +282,7 @@ mod tests {
     /// Maps `[at, at + len)` as a view of `section` from `offset`, as
     /// [`title_memory_view`] does, without telling the write guards.
     fn map(at: usize, len: usize, section: usize, offset: u64) {
-        let mut v = views();
+        let mut v = views_write();
         if let Some(old) = v.views.insert(at, (len, section, offset)) {
             v.index(at, old, false);
         }

@@ -93,7 +93,32 @@ enum Scope<'a> {
     Wine { pix: bool, vkd3d: Option<&'a str> },
 }
 
-type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
+#[derive(Default)]
+struct Pending {
+    map: Mutex<HashMap<String, Arc<[u8]>>>,
+    len: std::sync::atomic::AtomicUsize,
+}
+
+impl Pending {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len.load(std::sync::atomic::Ordering::Acquire) == 0
+    }
+
+    fn contains_key(&self, name: &str) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name)
+    }
+
+    fn get_cloned(&self, name: &str) -> Option<Arc<[u8]>> {
+        if self.is_empty() {
+            return None;
+        }
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned()
+    }
+}
 
 const PACK_SHARDS: usize = 16;
 const PACK_IDX_MAGIC: &[u8; 8] = b"LUCIAPK1";
@@ -110,13 +135,15 @@ struct PackLoc {
 #[derive(Default)]
 struct PackState {
     known: HashMap<[u8; 16], PackLoc>,
-    readers: [Option<Arc<File>>; PACK_SHARDS],
     dirty: bool,
 }
 
 struct Pack {
     dir: PathBuf,
     state: RwLock<PackState>,
+    /// Per-shard pool of independent `File` handles so concurrent worker reads
+    /// do not serialize on a single Windows kernel `FILE_OBJECT->Lock`.
+    reader_pools: [Mutex<Vec<File>>; PACK_SHARDS],
     write_lock: Mutex<[Option<File>; PACK_SHARDS]>,
 }
 
@@ -155,6 +182,7 @@ impl Pack {
             && bytes.len() >= PACK_IDX_MAGIC.len()
             && &bytes[..8] == PACK_IDX_MAGIC
         {
+            known.reserve((bytes.len() - PACK_IDX_MAGIC.len()) / PACK_ENTRY_BYTES);
             for chunk in bytes[8..].chunks_exact(PACK_ENTRY_BYTES) {
                 let key: [u8; 16] = chunk[0..16].try_into().unwrap();
                 let shard = chunk[16];
@@ -169,11 +197,8 @@ impl Pack {
         }
         Arc::new(Self {
             dir: dir.to_path_buf(),
-            state: RwLock::new(PackState {
-                known,
-                readers: std::array::from_fn(|_| None),
-                dirty: false,
-            }),
+            state: RwLock::new(PackState { known, dirty: false }),
+            reader_pools: std::array::from_fn(|_| Mutex::new(Vec::new())),
             write_lock: Mutex::new(std::array::from_fn(|_| None)),
         })
     }
@@ -185,25 +210,18 @@ impl Pack {
 
     fn read_blob(&self, name: &str) -> Option<Found> {
         let key = parse_name_key(name)?;
-        let (loc, reader) = {
+        let loc = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            let loc = *guard.known.get(&key)?;
-            let reader = guard.readers[loc.shard as usize].clone();
-            (loc, reader)
+            *guard.known.get(&key)?
         };
-        let file = match reader {
+        let shard = loc.shard as usize;
+        let file = {
+            let mut pool = self.reader_pools[shard].lock().unwrap_or_else(|e| e.into_inner());
+            pool.pop()
+        };
+        let file = match file {
             Some(f) => f,
-            None => {
-                let opened = Arc::new(File::open(shard_path(&self.dir, loc.shard)).ok()?);
-                let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-                let slot = &mut guard.readers[loc.shard as usize];
-                if let Some(existing) = slot {
-                    existing.clone()
-                } else {
-                    *slot = Some(opened.clone());
-                    opened
-                }
-            }
+            None => File::open(shard_path(&self.dir, loc.shard)).ok()?,
         };
         let mut buf = vec![0u8; loc.len as usize];
         #[cfg(windows)]
@@ -229,13 +247,19 @@ impl Pack {
         };
         #[cfg(not(windows))]
         let ok = false;
+        {
+            let mut pool = self.reader_pools[shard].lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < 16 {
+                pool.push(file);
+            }
+        }
         if !ok {
             return Some(Found::Damaged);
         }
         if loc.hash16 != blake3::hash(&buf).as_bytes()[..16] {
             return Some(Found::Damaged);
         }
-        Some(Found::Blob(Arc::from(buf)))
+        Some(Found::Blob(BlobData::Owned(buf)))
     }
 
     fn append(&self, name: &str, blob: &[u8], replace: bool) -> bool {
@@ -424,7 +448,7 @@ impl Store {
     }
 
     fn on_disk(&self, name: &str) -> bool {
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+        if self.pending.contains_key(name) {
             return true;
         }
         if self.pack.as_ref().is_some_and(|p| p.contains(name)) {
@@ -785,10 +809,26 @@ fn note_in_play(from_blob: bool, driver: Duration) {
     counts.add(driver);
 }
 
+enum BlobData {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+impl std::ops::Deref for BlobData {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            BlobData::Owned(v) => v,
+            BlobData::Shared(a) => a,
+        }
+    }
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>),
+    Blob(BlobData),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -797,8 +837,8 @@ enum Found {
 
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(store: &Store, name: &str) -> Found {
-    if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
-        return Found::Blob(blob.clone());
+    if let Some(blob) = store.pending.get_cloned(name) {
+        return Found::Blob(BlobData::Shared(blob));
     }
     let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = lucias_tracy::zone!("pipeline blob: read");
@@ -827,7 +867,7 @@ fn read(store: &Store, name: &str) -> Found {
                         blob: blob.clone(),
                     });
                 }
-                Found::Blob(blob)
+                Found::Blob(BlobData::Shared(blob))
             } else {
                 Found::Damaged
             }
@@ -1082,13 +1122,15 @@ enum Job {
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pending = store.pending.map.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dir) = &store.entries else {
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
+        store.pending.len.store(pending.len(), std::sync::atomic::Ordering::Release);
         return;
     };
     pending.insert(name.to_owned(), blob.clone());
+    store.pending.len.store(pending.len(), std::sync::atomic::Ordering::Release);
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
@@ -1099,6 +1141,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         replace,
     }) {
         pending.remove(name);
+        store.pending.len.store(pending.len(), std::sync::atomic::Ordering::Release);
         COUNTS.queue.fetch_sub(1, Relaxed);
     }
 }
@@ -1116,9 +1159,10 @@ pub(crate) fn queue_peak() -> u64 {
 
 /// Removes a completed job's blob if a later job has not replaced it.
 fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
-    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
-        pending.remove(name);
+    let mut map = pending.map.lock().unwrap_or_else(|e| e.into_inner());
+    if map.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
+        map.remove(name);
+        pending.len.store(map.len(), std::sync::atomic::Ordering::Release);
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
 }

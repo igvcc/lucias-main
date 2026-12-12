@@ -147,6 +147,7 @@ pub(crate) struct Object {
     /// Write locks open on it now.
     open: AtomicU32,
     /// Lock openings, closes and uploads so far (the check's generation).
+    #[cfg(feature = "diagnostics")]
     events: AtomicU64,
     /// Registered by the API's creation inside the title's call.
     by_api: bool,
@@ -155,7 +156,7 @@ pub(crate) struct Object {
     /// which names it, not at `gbuf_release_parts`.
     borrowed: bool,
     /// Its copy was made (its first use).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[cfg(feature = "diagnostics")]
     used: AtomicBool,
     /// The title's frames above the creation.
     #[cfg(feature = "diagnostics")]
@@ -188,9 +189,11 @@ impl Object {
             heap,
             left: AtomicU8::new(0),
             open: AtomicU32::new(0),
+            #[cfg(feature = "diagnostics")]
             events: AtomicU64::new(0),
             by_api,
             borrowed,
+            #[cfg(feature = "diagnostics")]
             used: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             chain: crate::writers::title_chain(),
@@ -263,6 +266,7 @@ impl Object {
 
     /// Its copy is made: the first use.
     pub(crate) fn first_use(&self) {
+        #[cfg(feature = "diagnostics")]
         self.used.store(true, Relaxed);
     }
 }
@@ -737,8 +741,11 @@ pub(crate) fn any() -> bool {
 /// Another title buffer is registered over `[start, start + len)`, which
 /// an object of the class's entry covers: two entries answer for its bytes
 /// (counted, must be 0; said once).
+static OVERLAID_ONCE: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn registered_over(start: usize, len: usize) {
-    if EVER[OVERLAID].fetch_add(1, Relaxed) == 0 {
+    add(OVERLAID, 1);
+    if !OVERLAID_ONCE.swap(true, Relaxed) {
         tracing::warn!(
             start = format_args!("{start:#x}"),
             len,
@@ -905,6 +912,7 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn lock_opened(object: &Object) {
     object.open.fetch_add(1, Relaxed);
     OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
+    #[cfg(feature = "diagnostics")]
     object.events.fetch_add(1, Relaxed);
     add(LOCKS, 1);
 }
@@ -924,6 +932,7 @@ pub(crate) fn opened() -> u64 {
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
     let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    #[cfg(feature = "diagnostics")]
     object.events.fetch_add(1, Relaxed);
     if !seen {
         add(CLOSES_UNSEEN, 1);
@@ -936,6 +945,7 @@ pub(crate) fn lock_closing(object: &Object) -> bool {
 /// was open (so the unlock belongs to a lock opened after the object left).
 pub(crate) fn lock_closing_left(object: &Object) -> bool {
     let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    #[cfg(feature = "diagnostics")]
     if seen {
         object.events.fetch_add(1, Relaxed);
     }
@@ -999,7 +1009,10 @@ pub(crate) fn directory_declared() {
 /// An upload of `object` at a submission is an event of its bytes (the
 /// check's generation moves with it).
 pub(crate) fn lock_event(object: &Object) {
+    #[cfg(feature = "diagnostics")]
     object.events.fetch_add(1, Relaxed);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = object;
 }
 
 /// An object's bytes went up at the submission of a list that used it
@@ -1066,14 +1079,19 @@ const BORROWED_IN: usize = AT_SUBMIT_BYTES + 1;
 const BORROWED_IN_BYTES: usize = BORROWED_IN + 2;
 const BORROWED_OUT: usize = BORROWED_IN_BYTES + 2;
 const BORROWED_RELEASED: usize = BORROWED_OUT + OUTS;
+#[cfg(feature = "diagnostics")]
 const N: usize = BORROWED_RELEASED + 1;
 
 /// Since the start.
+#[cfg(feature = "diagnostics")]
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 #[inline]
 fn add(what: usize, n: u64) {
+    #[cfg(feature = "diagnostics")]
     EVER[what].fetch_add(n, Relaxed);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (what, n);
 }
 
 // ----- The miss count -----

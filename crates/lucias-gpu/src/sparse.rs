@@ -179,8 +179,11 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
-static PENDING: AtomicBool = AtomicBool::new(false);
+/// Whether [`send`] has immediate map/dead work (`HAS_WORK`) or the earliest
+/// monotonic microsecond timestamp when an `idle` chunk expires (`NEXT_IDLE_US`,
+/// `u64::MAX` when `idle` is empty). Both updated strictly under [`SPARSE`]'s lock.
+static HAS_WORK: AtomicBool = AtomicBool::new(false);
+static NEXT_IDLE_US: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
@@ -386,7 +389,7 @@ impl Sparse {
             }
         }
         if !r.to_map.is_empty() {
-            PENDING.store(true, Ordering::Release);
+            HAS_WORK.store(true, Ordering::Release);
         }
         Some(Span { sparse: self.clone(), first, last })
     }
@@ -411,7 +414,7 @@ impl Drop for Sparse {
             } else {
                 entry.dead = true;
                 r.dead.push(self.id);
-                PENDING.store(true, Ordering::Release);
+                HAS_WORK.store(true, Ordering::Release);
                 None
             }
         };
@@ -449,9 +452,12 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
             continue;
         }
         if k.mapped {
+            let was_empty = idle.is_empty();
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
-            PENDING.store(true, Ordering::Release);
+            if was_empty {
+                NEXT_IDLE_US.store(now.saturating_add(IDLE_US), Ordering::Release);
+            }
         } else {
             entry.chunks.remove(&c);
             to_map.remove(&(id, c));
@@ -474,10 +480,19 @@ struct Op {
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
-    if !PENDING.load(Ordering::Acquire) {
-        return;
-    }
-    let now = crate::host::now_us();
+    let now = if HAS_WORK.load(Ordering::Acquire) {
+        crate::host::now_us()
+    } else {
+        let next = NEXT_IDLE_US.load(Ordering::Acquire);
+        if next == u64::MAX {
+            return;
+        }
+        let now = crate::host::now_us();
+        if now < next {
+            return;
+        }
+        now
+    };
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -540,7 +555,11 @@ pub(crate) fn send(host: &crate::host::Host) {
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
             ended.push(e.resource);
         }
-        PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
+        HAS_WORK.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
+        NEXT_IDLE_US.store(
+            idle.front().map_or(u64::MAX, |(at, _, _)| at.saturating_add(IDLE_US)),
+            Ordering::Release,
+        );
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
@@ -557,39 +576,94 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
 }
 
-/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
+/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer),
+/// coalescing contiguous tile runs and reusing TLS scratch buffers.
 fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
-    let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
-    ops.sort_by_key(key);
-    for group in ops.chunk_by(|a, b| key(a) == key(b)) {
-        let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
-            group.iter().map(|o| D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
-        let sizes: Vec<D3D12_TILE_REGION_SIZE> =
-            group.iter().map(|o| D3D12_TILE_REGION_SIZE { NumTiles: o.tiles, UseBox: false.into(), ..Default::default() }).collect();
-        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = group
-            .iter()
-            .map(|o| if o.heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL })
-            .collect();
-        let offsets: Vec<u32> = group.iter().map(|o| o.heap.as_ref().map_or(0, |h| h.1)).collect();
-        let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
-        let n = group.len() as u32;
-        // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
-        // in the buffer and the heap ranges in the heap (pieces of it).
-        unsafe {
-            queue.UpdateTileMappings(
-                &group[0].resource,
-                n,
-                Some(coords.as_ptr()),
-                Some(sizes.as_ptr()),
-                group[0].heap.as_ref().map(|h| &h.0),
-                n,
-                Some(flags.as_ptr()),
-                Some(offsets.as_ptr()),
-                Some(counts.as_ptr()),
-                D3D12_TILE_MAPPING_FLAG_NONE,
-            );
-        }
+    let group_key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
+    ops.sort_by_key(|o| (group_key(o), o.tile));
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(
+            Vec<D3D12_TILED_RESOURCE_COORDINATE>,
+            Vec<D3D12_TILE_REGION_SIZE>,
+            Vec<D3D12_TILE_RANGE_FLAGS>,
+            Vec<u32>,
+            Vec<u32>,
+        )> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
     }
+    SCRATCH.with(|cell| {
+        let (coords, sizes, flags, offsets, counts) = &mut *cell.borrow_mut();
+        for group in ops.chunk_by(|a, b| group_key(a) == group_key(b)) {
+            coords.clear();
+            sizes.clear();
+            flags.clear();
+            offsets.clear();
+            counts.clear();
+            let is_map = group[0].heap.is_some();
+            let mut total_tiles: u32 = 0;
+            let mut cur_tile: u32 = 0;
+            let mut cur_tiles: u32 = 0;
+            let mut cur_heap_off: u32 = 0;
+            for o in group {
+                let heap_off = o.heap.as_ref().map_or(0, |h| h.1);
+                let contiguous = cur_tiles > 0
+                    && cur_tile.checked_add(cur_tiles) == Some(o.tile)
+                    && (!is_map || cur_heap_off.checked_add(cur_tiles) == Some(heap_off))
+                    && cur_tiles.checked_add(o.tiles).is_some();
+                if contiguous {
+                    cur_tiles += o.tiles;
+                } else {
+                    if cur_tiles > 0 {
+                        coords.push(D3D12_TILED_RESOURCE_COORDINATE { X: cur_tile, Y: 0, Z: 0, Subresource: 0 });
+                        sizes.push(D3D12_TILE_REGION_SIZE { NumTiles: cur_tiles, UseBox: false.into(), ..Default::default() });
+                        if is_map {
+                            flags.push(D3D12_TILE_RANGE_FLAG_NONE);
+                            offsets.push(cur_heap_off);
+                            counts.push(cur_tiles);
+                        }
+                        total_tiles = total_tiles.saturating_add(cur_tiles);
+                    }
+                    cur_tile = o.tile;
+                    cur_tiles = o.tiles;
+                    cur_heap_off = heap_off;
+                }
+            }
+            if cur_tiles > 0 {
+                coords.push(D3D12_TILED_RESOURCE_COORDINATE { X: cur_tile, Y: 0, Z: 0, Subresource: 0 });
+                sizes.push(D3D12_TILE_REGION_SIZE { NumTiles: cur_tiles, UseBox: false.into(), ..Default::default() });
+                if is_map {
+                    flags.push(D3D12_TILE_RANGE_FLAG_NONE);
+                    offsets.push(cur_heap_off);
+                    counts.push(cur_tiles);
+                }
+                total_tiles = total_tiles.saturating_add(cur_tiles);
+            }
+            let num_regions = coords.len() as u32;
+            let (num_ranges, flags_ptr, offsets_ptr, counts_ptr) = if is_map {
+                (flags.len() as u32, flags.as_ptr(), offsets.as_ptr(), counts.as_ptr())
+            } else {
+                flags.push(D3D12_TILE_RANGE_FLAG_NULL);
+                offsets.push(0);
+                counts.push(total_tiles);
+                (1u32, flags.as_ptr(), offsets.as_ptr(), counts.as_ptr())
+            };
+            // SAFETY: our queue, a live reserved buffer and heap; valid regions
+            // and heap ranges with matching total tile counts.
+            unsafe {
+                queue.UpdateTileMappings(
+                    &group[0].resource,
+                    num_regions,
+                    Some(coords.as_ptr()),
+                    Some(sizes.as_ptr()),
+                    group[0].heap.as_ref().map(|h| &h.0),
+                    num_ranges,
+                    Some(flags_ptr),
+                    Some(offsets_ptr),
+                    Some(counts_ptr),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+        }
+    });
 }
 
 /// A class's counts for the ray-tracing report.

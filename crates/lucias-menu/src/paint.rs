@@ -9,38 +9,38 @@ use crate::model::{Right, View};
 pub const LEFT: f32 = 28.0;
 pub const TOP: f32 = 28.0;
 
-const WIDTH: f32 = 420.0;
-const HEADER: f32 = 64.0;
-const SUBTITLE: f32 = 34.0;
-const ROW: f32 = 40.0;
-const FOOTER: f32 = 28.0;
-const GAP: f32 = 10.0;
-const PAD: f32 = 18.0;
-const RADIUS: f32 = 16.0;
-const HELP_RADIUS: f32 = 12.0;
-const PILL_RADIUS: f32 = 10.0;
-const TITLE_PX: f32 = 26.0;
-const BODY_PX: f32 = 17.0;
-const CAPTION_PX: f32 = 14.0;
+const WIDTH: f32 = 400.0;
+const HEADER: f32 = 54.0;
+const SUBTITLE: f32 = 30.0;
+const ROW: f32 = 36.0;
+const FOOTER: f32 = 26.0;
+const GAP: f32 = 8.0;
+const PAD: f32 = 14.0;
+const RADIUS: f32 = 12.0;
+const HELP_RADIUS: f32 = 10.0;
+const PILL_RADIUS: f32 = 8.0;
+const TITLE_PX: f32 = 23.0;
+const BODY_PX: f32 = 16.0;
+const CAPTION_PX: f32 = 13.0;
 const HELP_LINES: usize = 3;
 
 pub type Colour = [u8; 4];
 
-// Apple Glass Minimal palette (dark frosted glass + hairline borders + iOS accents).
-pub const GLASS_CARD: Colour = [20, 22, 28, 214];
-pub const GLASS_HEADER: Colour = [28, 31, 40, 226];
-pub const GLASS_PILL: Colour = [255, 255, 255, 34];
-pub const GLASS_PILL_BORDER: Colour = [255, 255, 255, 72];
-pub const GLASS_BORDER: Colour = [255, 255, 255, 42];
-pub const GLASS_SPECULAR: Colour = [255, 255, 255, 76];
-pub const DIVIDER: Colour = [255, 255, 255, 22];
-pub const ACCENT_BLUE: Colour = [10, 132, 255, 255];
-pub const TOGGLE_ON: Colour = [48, 209, 88, 255];
-pub const TOGGLE_OFF: Colour = [255, 255, 255, 44];
-pub const WHITE: Colour = [245, 247, 250, 255];
-pub const TEXT_SECONDARY: Colour = [168, 174, 186, 255];
-pub const TEXT_MUTED: Colour = [118, 124, 136, 255];
-pub const WARN: Colour = [255, 185, 70, 255];
+// v2.0 Ultra-Minimalist Obsidian palette (dark frosted glass + 1px hairlines + ice-blue/emerald).
+pub const GLASS_CARD: Colour = [13, 14, 18, 224];
+pub const GLASS_HEADER: Colour = [18, 20, 26, 236];
+pub const GLASS_PILL: Colour = [255, 255, 255, 22];
+pub const GLASS_PILL_BORDER: Colour = [255, 255, 255, 56];
+pub const GLASS_BORDER: Colour = [255, 255, 255, 24];
+pub const GLASS_SPECULAR: Colour = [255, 255, 255, 42];
+pub const DIVIDER: Colour = [255, 255, 255, 20];
+pub const ACCENT_BLUE: Colour = [147, 197, 253, 255];
+pub const TOGGLE_ON: Colour = [52, 211, 153, 255];
+pub const TOGGLE_OFF: Colour = [255, 255, 255, 36];
+pub const WHITE: Colour = [244, 244, 245, 255];
+pub const TEXT_SECONDARY: Colour = [212, 216, 224, 255];
+pub const TEXT_MUTED: Colour = [139, 144, 158, 255];
+pub const WARN: Colour = [251, 191, 36, 255];
 
 pub struct Fonts {
     pub script: Atlas,

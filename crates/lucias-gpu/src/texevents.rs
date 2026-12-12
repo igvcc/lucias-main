@@ -1239,6 +1239,15 @@ impl Queue {
 /// with the new memory, which replaces the arena only if it still lacks
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
+#[inline]
+fn sync_queue_flags(q: &Queue) {
+    HAS_QUEUED.store(
+        !q.uploads.is_empty() || !q.mirrors.is_empty() || !q.unbind.is_empty(),
+        std::sync::atomic::Ordering::Release,
+    );
+    HAS_OBJECTS.store(!q.objects.is_empty(), std::sync::atomic::Ordering::Release);
+}
+
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     let want = {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1247,7 +1256,11 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             return None;
         }
         match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
+            Ok((cut, _)) => {
+                let r = then(q, cut);
+                sync_queue_flags(q);
+                return Some(r);
+            }
             Err(want) => want,
         }
     };
@@ -1261,16 +1274,22 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     }
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
     let r = then(q, cut);
+    sync_queue_flags(q);
     drop(g);
     drop(spare);
     Some(r)
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+static HAS_QUEUED: AtomicBool = AtomicBool::new(false);
+static HAS_OBJECTS: AtomicBool = AtomicBool::new(false);
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Queue::default))
+    let q = g.get_or_insert_with(Queue::default);
+    let r = f(q);
+    sync_queue_flags(q);
+    r
 }
 
 /// One event at a time: its registry decision, host texture and upload.
@@ -2565,11 +2584,57 @@ pub(crate) fn slot_freed(handle: u64) {
 /// made from its record, which names no view (null), before the texture it
 /// showed is let go. After the push the pool may give the slot to a view on
 /// any thread, whose making finds no hold and is made as from nothing.
-pub(crate) fn slot_returning(handle: u64) {
+/// Returns `true` if a hold was ended (and `descriptor::mirror_now` already ran).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn slot_returning(handle: u64) -> bool {
     if FREED_COUNT.load(Relaxed) == 0 {
+        return false;
+    }
+    let Some(f) = freed().remove(&handle) else { return false };
+    finish_freed_return(handle, f);
+    true
+}
+
+/// Batched version of [`slot_returning`] for `crate::slotfree::finish_send`:
+/// removes all held slots from [`FREED`] under a single lock acquisition, drops
+/// the lock, then mirrors each held slot and invokes `on_slot(handle, mirrored)`
+/// in the original slice order.
+pub(crate) fn slots_returning(handles: &[u64], mut on_slot: impl FnMut(u64, bool)) {
+    if FREED_COUNT.load(Relaxed) == 0 {
+        for &handle in handles {
+            on_slot(handle, false);
+        }
         return;
     }
-    let Some(f) = freed().remove(&handle) else { return };
+    let mut removed: Vec<(usize, Freed)> = Vec::new();
+    {
+        let mut map = freed();
+        if !map.is_empty() {
+            for (idx, &handle) in handles.iter().enumerate() {
+                if let Some(f) = map.remove(&handle) {
+                    removed.push((idx, f));
+                }
+            }
+        }
+    }
+    if removed.is_empty() {
+        for &handle in handles {
+            on_slot(handle, false);
+        }
+        return;
+    }
+    let mut iter = removed.into_iter().peekable();
+    for (idx, &handle) in handles.iter().enumerate() {
+        if let Some((_, f)) = iter.next_if(|(i, _)| *i == idx) {
+            finish_freed_return(handle, f);
+            on_slot(handle, true);
+        } else {
+            on_slot(handle, false);
+        }
+    }
+}
+
+fn finish_freed_return(handle: u64, f: Freed) {
     FREED_COUNT.fetch_sub(1, Relaxed);
     add(FREED_ENDED, 1);
     #[cfg(feature = "diagnostics")]
@@ -2602,7 +2667,8 @@ struct Freed {
 
 /// By title slot. Lock order: the registry's lock, and [`HELD`]'s and
 /// [`LINGER`]'s, before this one; none of the layer's is taken under it.
-static FREED: Mutex<BTreeMap<u64, Freed>> = Mutex::new(BTreeMap::new());
+static FREED: std::sync::LazyLock<Mutex<crate::host::FastMap<u64, Freed>>> =
+    std::sync::LazyLock::new(|| Mutex::new(crate::host::FastMap::default()));
 /// How many [`FREED`] has: with none, a making does not take its lock.
 static FREED_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics, since the last line: the most submissions and frames a
@@ -2610,7 +2676,7 @@ static FREED_COUNT: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 static FREED_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn freed() -> std::sync::MutexGuard<'static, BTreeMap<u64, Freed>> {
+fn freed() -> std::sync::MutexGuard<'static, crate::host::FastMap<u64, Freed>> {
     FREED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -3759,6 +3825,9 @@ fn fed_check(resource: crate::object::This) {
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
+    if !HAS_OBJECTS.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
     with_queue(|q| std::mem::take(&mut q.objects))
 }
 
@@ -3836,6 +3905,9 @@ pub(crate) fn take() -> Option<Drained> {
             check(frame);
             mips::frame();
         }
+    }
+    if !HAS_QUEUED.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
     }
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();

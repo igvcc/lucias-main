@@ -155,7 +155,7 @@ const HANG_GUARD: Duration = Duration::from_secs(120);
 fn await_persistence(store: &Store, blob: &[u8]) {
     let path = entry(store);
     let began = Instant::now();
-    while !store.pending.lock().unwrap().is_empty() {
+    while !store.pending.map.lock().unwrap().is_empty() {
         assert!(
             began.elapsed() < HANG_GUARD,
             "the writer still had {path:?} after {HANG_GUARD:?}"
@@ -467,7 +467,7 @@ fn a_process_store_keeps_to_the_cap_it_is_given() {
         driver.assert_calls(&[Call::Compiled]);
         assert!(!none.on_disk(PSO));
     }
-    assert!(none.pending.lock().unwrap().is_empty());
+    assert!(none.pending.map.lock().unwrap().is_empty());
 
     let room = Store::new(&scratch.0, Scope::NativeWindows(None), BLOB_A.len() as u64);
     assert!(!driver.request(&room, BLOB_A, true));

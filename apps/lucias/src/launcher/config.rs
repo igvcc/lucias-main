@@ -254,7 +254,7 @@ pub fn apply_preset(paths: &WorkspacePaths, cfg: &mut LauncherConfig, hw: &Hardw
             cfg.console = "series-s".to_owned();
             cfg.selected_build = "builtin-series-s".to_owned();
             cfg.dlss_preset = "E".to_owned();
-            cfg.place_pct = if hw.vram_mb <= 9500 { 74 } else { 78 };
+            cfg.place_pct = if hw.vram_mb <= 9500 { 66 } else { 78 };
             cfg.kept_mips_mb = 64;
             set_ini_key(&paths.settings_ini, "resolution", "1920x1080");
             set_ini_key(&paths.settings_ini, "upscaler_mode", "balanced");

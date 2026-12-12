@@ -63,6 +63,9 @@ float3 linear_to_pq(float3 nits) {
 }
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
+    // flags & 4: blended HUD overlay plane — discard fully transparent (0,0,0,0)
+    // pixels to skip back-buffer ROP read-modify-write and HDR PQ math.
+    if ((flags & 4u) != 0u && all(col == 0.0)) discard;
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
         float3 lin709 = pow(saturate(col.rgb), 2.2);
@@ -375,13 +378,13 @@ pub(crate) fn record(
         let hdr = crate::hdr::hdr_active();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
         let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
+        let flags: u32 = (if hdr && blend {
             2
         } else if hdr {
             1
         } else {
             0
-        };
+        }) | if blend { 4 } else { 0 };
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);

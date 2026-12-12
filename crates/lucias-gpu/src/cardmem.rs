@@ -210,8 +210,11 @@ fn look() -> (Option<Figures>, u64) {
 }
 
 /// Empty heaps each of the streamed textures' pools keeps while the use is
-/// at or under the target: 64 of them, 4 GiB of a pool.
+/// at or under the target: 64 of them (4 GiB) on roomy cards, capped to 4
+/// (256 MiB) on `<10 GiB` cards so transient dips below target do not
+/// accumulate GiBs of empty heaps behind the 10 s spare grace period.
 pub(crate) const SPARES_ROOM: usize = 64;
+const SPARES_ROOM_SMALL: usize = 4;
 /// The same while the use is over the target, or the system reports no
 /// figures.
 pub(crate) const SPARES_TIGHT: usize = 2;
@@ -230,14 +233,16 @@ pub(crate) const SPARES_TIGHT: usize = 2;
 const EMERGENCY_BUDGET_PCT: u64 = 94;
 
 #[inline]
-fn at_emergency_budget(f: Figures) -> bool {
+pub(crate) fn at_emergency_budget(f: Figures) -> bool {
     f.budget > 0 && f.used.saturating_mul(100) >= f.budget.saturating_mul(EMERGENCY_BUDGET_PCT)
 }
 
 pub(crate) fn spare_blocks(figures: Option<Figures>) -> usize {
     match figures {
         Some(f) if at_emergency_budget(f) => 0,
-        Some(f) if f.used <= f.target() => SPARES_ROOM,
+        Some(f) if f.used <= f.target() => {
+            if f.budget < 10 << 30 { SPARES_ROOM_SMALL } else { SPARES_ROOM }
+        }
         _ => SPARES_TIGHT,
     }
 }
@@ -262,22 +267,44 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
-/// `LUCIAS_VRAM_GUARD=1` (opt-in, off by default, read once): proactively drops
-/// kept mip caches when local VRAM usage reaches 88% of the DXGI budget,
-/// preventing silent spill into shared system RAM (3-4 FPS PCIe paging) on 8 GB GPUs.
+/// True when the card's DXGI local VRAM budget is tight (<= 10 GiB, e.g. 8 GB GPUs).
+pub(crate) fn tight_budget() -> bool {
+    figures().is_some_and(|f| f.budget > 0 && f.budget <= (10 << 30))
+}
+
+/// `LUCIAS_VRAM_GUARD` (default ON for <= 10 GiB VRAM budgets, opt-in `=1`
+/// above that; `0`/`off`/`false`/`no` disables): proactively drops kept mip
+/// caches at 88% of the DXGI budget, preventing silent spill into shared system
+/// RAM and DLSS-G VRAM exhaustion on 8 GB GPUs.
 pub(crate) fn vram_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let env = std::env::var("LUCIAS_VRAM_GUARD").ok();
+    let explicit = env.as_deref().map(|v| v.trim().to_ascii_lowercase());
+    if let Some(ref val) = explicit {
+        let on = matches!(val.as_str(), "1" | "on" | "true" | "yes");
+        return *ON.get_or_init(|| {
+            if on {
+                tracing::info!("card memory: VRAM guard active at 88% budget (LUCIAS_VRAM_GUARD)");
+            }
+            on
+        });
+    }
+    if figures().is_none() {
+        return false;
+    }
+    let on = tight_budget();
     *ON.get_or_init(|| {
-        let on = std::env::var("LUCIAS_VRAM_GUARD").ok().as_deref() == Some("1");
         if on {
-            tracing::info!("card memory: VRAM guard active at 88% budget (LUCIAS_VRAM_GUARD=1)");
+            tracing::info!("card memory: VRAM guard enabled automatically at 88% budget for <= 10 GiB GPU (LUCIAS_VRAM_GUARD=0 disables)");
         }
         on
     })
 }
 
-/// True when `LUCIAS_VRAM_GUARD=1` is enabled and local VRAM usage is at or
-/// above 88% of the budget.
+/// True when [`vram_guard`] is active and local VRAM usage is at or above 88% of the budget.
 pub(crate) fn vram_pressure(f: Figures) -> bool {
     vram_guard() && f.budget > 0 && f.used.saturating_mul(100) >= f.budget.saturating_mul(88)
 }
@@ -637,7 +664,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Figures, SPARES_ROOM, SPARES_TIGHT, spare_blocks};
+    use super::{Figures, SPARES_ROOM, SPARES_ROOM_SMALL, SPARES_TIGHT, spare_blocks};
 
     const GB: u64 = 1 << 30;
 
@@ -686,7 +713,7 @@ mod tests {
     fn a_small_card_follows_its_own_target() {
         let f = figures(4 * GB, 3 * GB);
         assert!(3 * GB < f.unwrap().target());
-        assert_eq!(spare_blocks(f), SPARES_ROOM);
+        assert_eq!(spare_blocks(f), SPARES_ROOM_SMALL);
         assert_eq!(
             spare_blocks(figures(4 * GB, 4 * GB - (200 << 20))),
             0

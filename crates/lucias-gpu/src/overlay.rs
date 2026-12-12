@@ -1187,8 +1187,14 @@ mod copy {
                 (s > 0).then_some(())?;
                 (raster(panel, Look::menu(s)), 0)
             }
-            Place::Corner | Place::Top => {
+            Place::Corner => {
                 let look = Look::corner(corner_scale(height));
+                let (w, h) = size(panel, &look);
+                (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
+                (raster(panel, look), look.px(CORNER_INSET))
+            }
+            Place::Top => {
+                let look = Look::corner((corner_scale(height) * 0.75).max(0.5));
                 let (w, h) = size(panel, &look);
                 (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
                 (raster(panel, look), look.px(CORNER_INSET))
@@ -1413,7 +1419,8 @@ mod copy {
         }
         let at = match place {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Top => ((width - f.Width) / 2, (14 * height).div_ceil(941)),
+            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())

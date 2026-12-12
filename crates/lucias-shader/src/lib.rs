@@ -56,6 +56,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/by_hash.rs"),
+        include_str!("emit/by_hash/bounded_scalar_reads.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
         include_str!("emit/halves.rs"),
@@ -92,6 +93,8 @@ pub fn sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`LUCIAS_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LUCIAS_CLASSIFIER_UINT",
+    "LUCIAS_HOST_FLOAT",
     "LUCIAS_LOOP_REPORT",
     "LUCIAS_MESH_EDGE_FLAGS",
     "LUCIAS_SHADER_LOOP_LIMIT",

@@ -17,7 +17,7 @@ pub(super) struct Snapshot {
     pub(super) height: u32,
 }
 
-// Palette (sRGB 0..255), the settings menu's.
-pub(super) const O_WHITE: [u8; 3] = [255, 255, 255];
-pub(super) const O_LABEL: [u8; 3] = [213, 162, 212];
-pub(super) const O_CYAN: [u8; 3] = [253, 116, 175];
+// v2.0 Obsidian + White + Ice Blue HUD palette.
+pub(super) const O_WHITE: [u8; 3] = [244, 244, 245];
+pub(super) const O_LABEL: [u8; 3] = [139, 144, 158];
+pub(super) const O_CYAN: [u8; 3] = [147, 197, 253];

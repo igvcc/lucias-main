@@ -56,18 +56,35 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    let Some([d0, d1]) = read::<[u32; 2]>(ib) else {
         return 0;
     };
     let blocks = u64::from(d0 & 0x1FFFF);
-    let mut records = vec![0u8; (blocks * 16) as usize];
-    if records.is_empty() || crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        packed_indices_len(d0, d1, &records)
-    } else {
-        // The records could not be read: the furthest placement falls back
-        // to the format's maximum.
-        packed_indices_len(d0, d1, &[])
+    if blocks == 0 {
+        return packed_indices_len(d0, d1, &[]);
     }
+    let needed = (blocks * 16) as usize;
+    thread_local! {
+        static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    const MAX_KEEP: usize = 64 * 1024;
+    RECORDS.with(|cell| {
+        let mut records = cell.borrow_mut();
+        if records.len() < needed {
+            records.resize(needed, 0);
+        }
+        let len = if crate::host::read_into((ib + 12) as *const u8, &mut records[..needed]) {
+            packed_indices_len(d0, d1, &records[..needed])
+        } else {
+            // The records could not be read: the furthest placement falls back
+            // to the format's maximum.
+            packed_indices_len(d0, d1, &[])
+        };
+        if records.capacity() > MAX_KEEP {
+            *records = Vec::new();
+        }
+        len
+    })
 }
 
 /// The header and block-record arithmetic of [`packed_indices`], pure: the
